@@ -1,0 +1,2088 @@
+# =====================================================================
+#  M5Stack Tab5 (ST7121) – Hallway control panel (ESPHome + LVGL)
+#  1280 x 720 landscape (USB-C on the right)
+#
+#  Pages (left navigation bar):  Home  |  Indoor air  |  EV  |  Cameras
+#  The screen turns off after ${idle_timeout} of inactivity. Touch and
+#  hallway motion wake it, as does the "Wake display" button in HA.
+#
+#  Single file (EV page included). In HA: the homeassistant/packages/
+#  ev_charging.yaml package and homeassistant/weather_sensors.yaml templates,
+#  and enable "Allow the device to perform Home Assistant actions".
+#
+#  Entity names are examples: change them to match your setup (see README).
+# =====================================================================
+
+substitutions:
+  name: tab5-hallway
+  friendly_name: Tab5 Eteinen
+  idle_timeout: 90s
+  brightness: "80%"
+  # Entity prefix of your go-eCharger (e.g. go_echarger_123456)
+  charger: go_echarger_000000
+  # Entity prefix of your car integration (e.g. MySkoda)
+  car: my_car
+  # Camera snapshots are fetched through Home Assistant
+  ha_url: !secret ha_url           # secrets.yaml: ha_url: "http://homeassistant.local:8123"
+  ha_token: !secret ha_token       # secrets.yaml: ha_token: "long-lived access token"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  on_boot:
+    - priority: -100
+      then:
+        - lvgl.page.show: page_home     # otherwise another page would show first
+        - script.execute: { id: highlight_nav, i: 0 }
+
+esp32:
+  variant: esp32p4
+  cpu_frequency: 360MHz      # 400 MHz is still experimental
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+    advanced:
+      enable_idf_experimental_features: true
+
+psram:
+  mode: hex
+  speed: 200MHz
+
+esp32_hosted:
+  variant: esp32c6
+  clk_pin: GPIO12
+  cmd_pin: GPIO13
+  d0_pin: GPIO11
+  d1_pin: GPIO10
+  d2_pin: GPIO9
+  d3_pin: GPIO8
+  reset_pin: GPIO15
+  slot: 1
+
+logger:
+  hardware_uart: USB_SERIAL_JTAG
+  level: INFO
+
+# --- For these three sections, use the values ESPHome Builder generated ---
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "Tab5 Fallback"
+    password: !secret fallback_password
+# ----------------------------------------------------------------------
+
+captive_portal:
+
+# ---------------------------------------------------------------------
+#  Hardware
+# ---------------------------------------------------------------------
+i2c:
+  - id: bsp_bus
+    sda: GPIO31
+    scl: GPIO32
+    frequency: 400kHz
+
+esp_ldo:
+  - voltage: 2.5V
+    channel: 3
+
+pi4ioe5v6408:
+  - id: pi4ioe1
+    address: 0x43
+  - id: pi4ioe2
+    address: 0x44
+
+switch:
+  - platform: gpio
+    id: wifi_power
+    name: "WiFi Power"
+    entity_category: config
+    pin:
+      pi4ioe5v6408: pi4ioe2
+      number: 0
+    restore_mode: ALWAYS_ON
+  - platform: gpio
+    id: charge_enable
+    name: "Battery charging"
+    entity_category: config
+    pin:
+      pi4ioe5v6408: pi4ioe2
+      number: 7
+    restore_mode: ALWAYS_ON
+
+display:
+  - platform: mipi_dsi
+    id: lcd
+    model: M5STACK-TAB5-ST7121
+    dimensions:
+      width: 720
+      height: 1280
+    reset_pin:
+      pi4ioe5v6408: pi4ioe1
+      number: 4
+    auto_clear_enabled: false
+    update_interval: never
+
+touchscreen:
+  # ST7121: touch works with polling and a fixed calibration
+  # (the GPIO23 interrupt line and reading the resolution from the chip did not work).
+  - platform: st7123
+    id: touch
+    i2c_id: bsp_bus
+    display: lcd
+    address: 0x55
+    update_interval: 50ms
+    reset_pin:
+      pi4ioe5v6408: pi4ioe1
+      number: 5
+    # Raw touch coordinates match the panel's native portrait orientation;
+    # LVGL rotates both the image and touch input (rotation: 90 below).
+    calibration:
+      x_min: 0
+      x_max: 720
+      y_min: 0
+      y_max: 1280
+    on_release:
+      - if:
+          condition: lvgl.is_paused
+          then:
+            - script.execute: wake_display
+
+output:
+  - platform: ledc
+    pin: GPIO22
+    id: backlight_pwm
+    frequency: 1000Hz
+
+light:
+  - platform: monochromatic
+    output: backlight_pwm
+    name: "Backlight"
+    id: backlight
+    restore_mode: ALWAYS_ON
+    default_transition_length: 300ms
+
+time:
+  - platform: homeassistant
+    id: ha_time
+    timezone: Europe/Helsinki
+    on_time_sync:
+      then:
+        - script.execute: update_clock
+    on_time:
+      - seconds: 0
+        then:
+          - script.execute: update_clock
+
+# ---------------------------------------------------------------------
+#  Fonts and colors
+# ---------------------------------------------------------------------
+font:
+  - file: "gfonts://Roboto"
+    id: f_s
+    size: 26
+    glyphs: &text_glyphs " !\"%()+,-./:;?0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzÄÖÅäöå°–€·"
+  - file: "gfonts://Roboto"
+    id: f_small
+    size: 20
+    glyphs: *text_glyphs
+  - file: "gfonts://Roboto"
+    id: f_m
+    size: 34
+    glyphs: *text_glyphs
+  - file: "gfonts://Roboto@700"
+    id: f_l
+    size: 48
+    glyphs: "0123456789.,-–°: cmkWhÄÖ/"
+  - file: "gfonts://Roboto@700"
+    id: f_xl
+    size: 140
+    glyphs: "0123456789.,-–°:"
+  - file: "gfonts://Roboto@700"
+    id: f_clock
+    size: 44
+    glyphs: "0123456789:-"
+  # Material Design Icons
+  - file: &mdi
+      type: web
+      url: "https://raw.githubusercontent.com/Templarian/MaterialDesign-Webfont/master/fonts/materialdesignicons-webfont.ttf"
+    id: f_weather_large
+    size: 150
+    glyphs: &weather_glyphs
+      - "\U000F0594"   # clear-night
+      - "\U000F0590"   # cloudy
+      - "\U000F0026"   # exceptional
+      - "\U000F0591"   # fog
+      - "\U000F0592"   # hail
+      - "\U000F0593"   # lightning
+      - "\U000F067E"   # lightning-rainy
+      - "\U000F0595"   # partlycloudy
+      - "\U000F0596"   # pouring
+      - "\U000F0597"   # rainy
+      - "\U000F0598"   # snowy
+      - "\U000F067F"   # snowy-rainy
+      - "\U000F0599"   # sunny
+      - "\U000F059D"   # windy
+      - "\U000F059E"   # windy-variant
+      - "\U000F0F2F"   # tuntematon
+  - file: *mdi
+    id: f_weather_small
+    size: 72
+    glyphs: *weather_glyphs
+  - file: *mdi
+    id: f_icon
+    size: 56
+    glyphs:
+      - "\U000F02DC"   # home
+      - "\U000F050F"   # thermometer
+      - "\U000F0B6C"   # car-electric
+      - "\U000F07AE"   # cctv
+
+  # --- EV page ---
+  - file: "gfonts://Roboto"
+    id: f_ev_s
+    size: 26
+    glyphs: &ev_glyphs " !\"%()+,-./:;?0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzÄÖÅäöå°–€·"
+  - file: "gfonts://Roboto"
+    id: f_ev_m
+    size: 34
+    glyphs: *ev_glyphs
+  - file: "gfonts://Roboto@700"
+    id: f_ev_l
+    size: 80
+    glyphs: "0123456789.,-– %c"
+  - file:
+      type: web
+      url: "https://raw.githubusercontent.com/Templarian/MaterialDesign-Webfont/master/fonts/materialdesignicons-webfont.ttf"
+    id: f_ev_ico
+    size: 56
+    glyphs:
+      - "\U000F0241"   # flash            – charge now
+      - "\U000F0594"   # weather-night    – overnight
+      - "\U000F0114"   # cash             – price limit
+      - "\U000F0415"   # plus
+      - "\U000F0374"   # minus
+
+
+color:
+  - id: c_bg
+    hex: "101418"
+  - id: c_card
+    hex: "1E252D"
+  - id: c_dim
+    hex: "8A96A3"
+  - id: c_on
+    hex: "2ECC71"
+  - id: c_warn
+    hex: "FF9F43"
+  - id: c_alarm
+    hex: "FF5252"
+
+  # --- EV page ---
+  - id: ev_bg
+    hex: "101418"
+  - id: ev_card
+    hex: "1E252D"
+  - id: ev_dim
+    hex: "8A96A3"
+  - id: ev_on
+    hex: "2ECC71"
+  - id: ev_btn
+    hex: "2A333D"
+
+
+# ---------------------------------------------------------------------
+#  Scripts
+# ---------------------------------------------------------------------
+script:
+  - id: wake_display
+    then:
+      - lvgl.resume:
+      - lvgl.widget.redraw:
+      - lambda: lv_display_trigger_activity(nullptr);
+      - light.turn_on:
+          id: backlight
+          brightness: ${brightness}
+
+  - id: update_clock
+    then:
+      - lvgl.label.update:
+          id: lbl_clock
+          text: !lambda |-
+            auto t = id(ha_time).now();
+            return t.is_valid() ? t.strftime("%H:%M") : std::string("--:--");
+      - lvgl.label.update:
+          id: lbl_date
+          text: !lambda |-
+            static const char *wd[] = {"", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+            static const char *mo[] = {"", "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                       "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+            auto t = id(ha_time).now();
+            if (!t.is_valid()) return std::string("");
+            return str_sprintf("%s %d %s", wd[t.day_of_week], t.day_of_month, mo[t.month]);
+      - lvgl.label.update:
+          id: lbl_big_clock
+          text: !lambda |-
+            auto t = id(ha_time).now();
+            return t.is_valid() ? t.strftime("%H:%M") : std::string("--:--");
+      - lvgl.label.update:
+          id: lbl_big_date
+          text: !lambda |-
+            static const char *wd[] = {"", "Sunday", "Monday", "Tuesday", "Wednesday",
+                                       "Thursday", "Friday", "Saturday"};
+            static const char *mo[] = {"", "January", "February", "March", "April", "May", "June",
+                                       "July", "August", "September", "October", "November", "December"};
+            auto t = id(ha_time).now();
+            if (!t.is_valid()) return std::string("");
+            return str_sprintf("%s, %d %s", wd[t.day_of_week], t.day_of_month, mo[t.month]);
+
+  # Navigation bar highlight: 0 = Home, 1 = Indoor air, 2 = EV, 3 = Cameras
+  - id: highlight_nav
+    parameters:
+      i: int
+    then:
+      - lambda: |-
+          lv_obj_t *n[] = {id(nav_home), id(nav_air), id(nav_ev), id(nav_cameras)};
+          // camera page mode: grid (1) or large image (2), elsewhere 0
+          if (i != 3) id(camera_mode) = 0;
+          else if (id(camera_mode) == 0) id(camera_mode) = 1;
+          for (int k = 0; k < 4; k++) {
+            lv_obj_set_style_text_color(n[k], k == i ? lv_color_hex(0x2ECC71) : lv_color_hex(0x8A96A3), 0);
+          }
+          // The home page has a big clock, so hide the top bar clock
+          if (i == 0) { lv_obj_set_hidden(id(lbl_clock), true); lv_obj_set_hidden(id(lbl_date), true); }
+          else { lv_obj_set_hidden(id(lbl_clock), false); lv_obj_set_hidden(id(lbl_date), false); }
+
+  # Weather icon and text. slot: 0 = now, 1–8 = forecast +3 ... +24 h
+  - id: set_weather_icon
+    parameters:
+      mode: string
+      slot: int
+    then:
+      - lambda: |-
+          struct W { const char *key; const char *icon; const char *txt; };
+          static const W taulu[] = {
+            {"clear-night", "\U000F0594", "Clear"},        {"cloudy", "\U000F0590", "Cloudy"},
+            {"exceptional", "\U000F0026", "Exceptional"},  {"fog", "\U000F0591", "Fog"},
+            {"hail", "\U000F0592", "Hail"},               {"lightning", "\U000F0593", "Thunder"},
+            {"lightning-rainy", "\U000F067E", "Thunderstorms"}, {"partlycloudy", "\U000F0595", "Partly cloudy"},
+            {"pouring", "\U000F0596", "Heavy rain"},      {"rainy", "\U000F0597", "Rain"},
+            {"snowy", "\U000F0598", "Snow"},               {"snowy-rainy", "\U000F067F", "Sleet"},
+            {"sunny", "\U000F0599", "Sunny"},              {"windy", "\U000F059D", "Windy"},
+            {"windy-variant", "\U000F059E", "Windy, cloudy"},
+          };
+          const char *icon = "\U000F0F2F", *txt = "–";
+          for (auto &w : taulu) if (mode == w.key) { icon = w.icon; txt = w.txt; break; }
+          lv_obj_t *ikonit[] = {id(ico_now), id(ico_h1), id(ico_h2), id(ico_h3), id(ico_h4),
+                                id(ico_h5), id(ico_h6), id(ico_h7), id(ico_h8)};
+          if (slot < 0 || slot > 8) return;
+          lv_label_set_text(ikonit[slot], icon);
+          if (slot == 0) lv_label_set_text(id(lbl_condition_now), txt);
+
+
+  # --- EV page ---
+  # Highlights the selected mode and shows its settings card
+  - id: ev_show_mode
+    parameters:
+      mode: string
+    then:
+      - lambda: |-
+          struct T { const char *name; lv_obj_t *button; lv_obj_t *card; };
+          T t[] = {
+            {"Forced", id(btn_ev_now),   id(card_ev_now)},
+            {"Overnight",   id(btn_ev_overnight),   id(card_ev_overnight)},
+            {"Default",    id(btn_ev_limit),   id(card_ev_limit)},
+          };
+          for (auto &e : t) {
+            if (mode == e.name) {
+              lv_obj_add_state(e.button, LV_STATE_CHECKED);
+              lv_obj_set_hidden(e.card, false);
+            } else {
+              lv_obj_clear_state(e.button, LV_STATE_CHECKED);
+              lv_obj_set_hidden(e.card, true);
+            }
+          }
+
+  - id: ev_select_mode
+    parameters:
+      mode: string
+    then:
+      - script.execute:              # immediate feedback, HA confirms afterwards
+          id: ev_show_mode
+          mode: !lambda return mode;
+      - homeassistant.action:
+          action: input_select.select_option
+          data:
+            entity_id: input_select.ev_charge_mode
+            option: !lambda return mode;
+
+  # Spot price color: green <= price limit, orange <= limit + 20 %, otherwise red
+  - id: ev_price_color
+    then:
+      - lambda: |-
+          float h = id(ev_price).state, r = id(ev_limit).state;
+          lv_color_t c = lv_color_hex(0xFFFFFF);
+          if (!std::isnan(h) && !std::isnan(r)) {
+            if (h <= r) c = lv_color_hex(0x2ECC71);
+            else if (h <= r * 1.2f) c = lv_color_hex(0xFF9F43);
+            else c = lv_color_hex(0xFF5252);
+          }
+          lv_obj_set_style_text_color(id(lbl_ev_price), c, 0);
+
+  # Price limit card: estimated charge level by the ready time
+  - id: ev_limit_estimate
+    then:
+      - lvgl.label.update:
+          id: lbl_ev_limit_estimate
+          text: !lambda |-
+            std::string at = id(ev_default_time).state;
+            float a = id(ev_default_estimate).state;
+            if (at.empty()) at = "--:--";
+            if (std::isnan(a)) return "Estimated charge at " + at + ": –";
+            return "Estimated charge at " + at + str_sprintf(": %.0f %%", a);
+
+  - id: ev_adjust_time
+    parameters:
+      minutes: int
+    then:
+      - homeassistant.action:
+          action: input_datetime.set_datetime
+          data:
+            entity_id: input_datetime.ev_ready_time
+            time: !lambda |-
+              int h = 7, m = 0;
+              sscanf(id(ev_ready).state.c_str(), "%d:%d", &h, &m);
+              int t = ((h * 60 + m + minutes) % 1440 + 1440) % 1440;
+              return str_sprintf("%02d:%02d:00", t / 60, t % 60);
+
+  - id: ev_adjust_number
+    parameters:
+      entity: string
+      current: float
+      step: float
+      lo: float
+      hi: float
+    then:
+      - homeassistant.action:
+          action: input_number.set_value
+          data:
+            entity_id: !lambda return entity;
+            value: !lambda |-
+              float v = std::isnan(current) ? lo : current;
+              v = std::min(hi, std::max(lo, v + step));
+              return str_sprintf("%.1f", v);
+
+  # Cameras: open a single camera full size (name = front_yard, back_yard, ...)
+  - id: open_camera
+    parameters:
+      name: string
+    then:
+      - lambda: |-
+          id(camera_mode) = 2;
+          std::string title = name;
+          std::replace(title.begin(), title.end(), '_', ' ');
+          if (!title.empty()) title[0] = toupper(title[0]);
+          lv_label_set_text(id(lbl_camera_large), title.c_str());
+      - online_image.set_url:
+          id: pic_large
+          url: !lambda 'return std::string("${ha_url}/api/camera_proxy/camera.cam_") + name + "_high?width=1104&height=621";'
+      - lvgl.page.show: page_camera_large
+      - script.execute: { id: highlight_nav, i: 3 }
+
+  - id: log_detection
+    parameters:
+      text: string
+    then:
+      - lambda: |-
+          auto t = id(ha_time).now();
+          std::string line = (t.is_valid() ? t.strftime("%H:%M") : std::string("--:--")) + "  " + text;
+          std::string &l = id(detections);
+          l = line + (l.empty() ? "" : "\n" + l);
+          // keep the 6 most recent
+          size_t pos = 0; int n = 0;
+          while (n < 6 && (pos = l.find('\n', pos)) != std::string::npos) { pos++; n++; }
+          if (n == 6) l = l.substr(0, pos - 1);
+          lv_label_set_text(id(lbl_detections), l.c_str());
+
+# ---------------------------------------------------------------------
+#  Cameras: snapshots from Home Assistant's camera_proxy API.
+#  HA scales the image (width/height), the Tab5 decodes the JPEG.
+#  Camera entities: camera.cam_<name>_high (e.g. Frigate/Reolink).
+# ---------------------------------------------------------------------
+http_request:
+  verify_ssl: true
+  timeout: 10s
+
+globals:
+  - id: camera_mode          # 0 = not on camera page, 1 = grid, 2 = large image
+    type: int
+    initial_value: "0"
+  - id: camera_turn         # whose turn to refresh in the grid, 0..4
+    type: int
+    initial_value: "0"
+  - id: detections         # latest detections, newline separated
+    type: std::string
+    initial_value: '""'
+
+image:
+  - platform: online_image
+    id: pic_front_yard
+    url: "${ha_url}/api/camera_proxy/camera.cam_front_yard_high?width=352&height=198"
+    format: JPEG
+    type: RGB565
+    resize: 352x198
+    update_interval: never
+    request_headers:
+      Authorization: "Bearer ${ha_token}"
+    on_download_finished:
+      - lvgl.image.update: { id: img_front_yard, src: pic_front_yard }
+    on_error:
+      - logger.log: "Failed to fetch front_yard snapshot"
+  - platform: online_image
+    id: pic_back_yard
+    url: "${ha_url}/api/camera_proxy/camera.cam_back_yard_high?width=352&height=198"
+    format: JPEG
+    type: RGB565
+    resize: 352x198
+    update_interval: never
+    request_headers:
+      Authorization: "Bearer ${ha_token}"
+    on_download_finished:
+      - lvgl.image.update: { id: img_back_yard, src: pic_back_yard }
+    on_error:
+      - logger.log: "Failed to fetch back_yard snapshot"
+  - platform: online_image
+    id: pic_carport
+    url: "${ha_url}/api/camera_proxy/camera.cam_carport_high?width=352&height=198"
+    format: JPEG
+    type: RGB565
+    resize: 352x198
+    update_interval: never
+    request_headers:
+      Authorization: "Bearer ${ha_token}"
+    on_download_finished:
+      - lvgl.image.update: { id: img_carport, src: pic_carport }
+    on_error:
+      - logger.log: "Failed to fetch carport snapshot"
+  - platform: online_image
+    id: pic_shed
+    url: "${ha_url}/api/camera_proxy/camera.cam_shed_high?width=352&height=198"
+    format: JPEG
+    type: RGB565
+    resize: 352x198
+    update_interval: never
+    request_headers:
+      Authorization: "Bearer ${ha_token}"
+    on_download_finished:
+      - lvgl.image.update: { id: img_shed, src: pic_shed }
+    on_error:
+      - logger.log: "Failed to fetch shed snapshot"
+  - platform: online_image
+    id: pic_storage
+    url: "${ha_url}/api/camera_proxy/camera.cam_storage_high?width=352&height=198"
+    format: JPEG
+    type: RGB565
+    resize: 352x198
+    update_interval: never
+    request_headers:
+      Authorization: "Bearer ${ha_token}"
+    on_download_finished:
+      - lvgl.image.update: { id: img_storage, src: pic_storage }
+    on_error:
+      - logger.log: "Failed to fetch storage snapshot"
+  - platform: online_image
+    id: pic_large
+    url: "${ha_url}/api/camera_proxy/camera.cam_front_yard_high?width=1104&height=621"
+    format: JPEG
+    type: RGB565
+    resize: 1104x621
+    update_interval: never
+    request_headers:
+      Authorization: "Bearer ${ha_token}"
+    on_download_finished:
+      - lvgl.image.update: { id: img_large, src: pic_large }
+    on_error:
+      - logger.log: "Failed to fetch large snapshot"
+
+# One snapshot request at a time: in the grid each image refreshes every 10 s
+# (in turns, every 2 s), in the large view the image refreshes every 2 s.
+interval:
+  - interval: 2s
+    then:
+      - if:
+          condition:
+            lambda: 'return id(camera_mode) == 1;'
+          then:
+            - lambda: |-
+                switch (id(camera_turn)) {
+                  case 0: id(pic_front_yard).update(); break;
+                  case 1: id(pic_back_yard).update(); break;
+                  case 2: id(pic_carport).update(); break;
+                  case 3: id(pic_shed).update(); break;
+                  default: id(pic_storage).update(); break;
+                }
+                id(camera_turn) = (id(camera_turn) + 1) % 5;
+      - if:
+          condition:
+            lambda: 'return id(camera_mode) == 2;'
+          then:
+            - component.update: pic_large
+
+# Person and vehicle detections. A person in the front yard or carport
+# wakes the display and opens that camera full size.
+binary_sensor:
+  # Motion in the hallway wakes the display (it turns off again ${idle_timeout}
+  # after the last motion or touch)
+  - platform: homeassistant
+    id: motion_hallway
+    entity_id: binary_sensor.motion_hallway_occupancy
+    on_press:
+      - script.execute: wake_display
+
+  # EV charging warning (HA: binary_sensor.ev_charge_warning)
+  - platform: homeassistant
+    id: ev_warning
+    entity_id: binary_sensor.ev_charge_warning
+    on_state:
+      - lambda: 'lv_obj_set_hidden(id(badge_ev_warning), !x);'
+  - platform: homeassistant
+    id: person_front_yard
+    entity_id: binary_sensor.cam_front_yard_person_detected
+    on_press:
+      - script.execute: { id: log_detection, text: "Person, front yard" }
+      - script.execute: { id: open_camera, name: "front_yard" }
+      - script.execute: wake_display
+  - platform: homeassistant
+    id: vehicle_front_yard
+    entity_id: binary_sensor.cam_front_yard_vehicle_detected
+    on_press:
+      - script.execute: { id: log_detection, text: "Vehicle, front yard" }
+  - platform: homeassistant
+    id: person_carport
+    entity_id: binary_sensor.cam_carport_person_detected
+    on_press:
+      - script.execute: { id: log_detection, text: "Person, carport" }
+      - script.execute: { id: open_camera, name: "carport" }
+      - script.execute: wake_display
+  - platform: homeassistant
+    id: vehicle_carport
+    entity_id: binary_sensor.cam_carport_vehicle_detected
+    on_press:
+      - script.execute: { id: log_detection, text: "Vehicle, carport" }
+  - platform: homeassistant
+    id: person_back_yard
+    entity_id: binary_sensor.cam_back_yard_person_detected
+    on_press:
+      - script.execute: { id: log_detection, text: "Person, back yard" }
+  - platform: homeassistant
+    id: vehicle_back_yard
+    entity_id: binary_sensor.cam_back_yard_vehicle_detected
+    on_press:
+      - script.execute: { id: log_detection, text: "Vehicle, back yard" }
+  - platform: homeassistant
+    id: person_shed
+    entity_id: binary_sensor.cam_shed_person_detected
+    on_press:
+      - script.execute: { id: log_detection, text: "Person, shed" }
+  - platform: homeassistant
+    id: vehicle_shed
+    entity_id: binary_sensor.cam_shed_vehicle_detected
+    on_press:
+      - script.execute: { id: log_detection, text: "Vehicle, shed" }
+
+# ---------------------------------------------------------------------
+#  Button that HA can press to wake the display (e.g. hallway motion,
+#  person in the front yard)
+# ---------------------------------------------------------------------
+button:
+  - platform: template
+    id: btn_wake
+    name: "Wake display"
+    icon: mdi:monitor-shimmer
+    on_press:
+      - script.execute: wake_display
+
+# ---------------------------------------------------------------------
+#  Data from Home Assistant – Home page
+# ---------------------------------------------------------------------
+text_sensor:
+  # --- 24 h forecast (every 3 h) ---
+  - platform: homeassistant
+    id: h1_condition
+    entity_id: sensor.weather_forecast_3h
+    attribute: condition
+    on_value:
+      - script.execute: { id: set_weather_icon, mode: !lambda return x;, slot: 1 }
+  - platform: homeassistant
+    id: h1_time
+    entity_id: sensor.weather_forecast_3h
+    attribute: time
+    on_value: [lvgl.label.update: { id: lbl_h1_time, text: !lambda return x; }]
+  - platform: homeassistant
+    id: h2_condition
+    entity_id: sensor.weather_forecast_6h
+    attribute: condition
+    on_value:
+      - script.execute: { id: set_weather_icon, mode: !lambda return x;, slot: 2 }
+  - platform: homeassistant
+    id: h2_time
+    entity_id: sensor.weather_forecast_6h
+    attribute: time
+    on_value: [lvgl.label.update: { id: lbl_h2_time, text: !lambda return x; }]
+  - platform: homeassistant
+    id: h3_condition
+    entity_id: sensor.weather_forecast_9h
+    attribute: condition
+    on_value:
+      - script.execute: { id: set_weather_icon, mode: !lambda return x;, slot: 3 }
+  - platform: homeassistant
+    id: h3_time
+    entity_id: sensor.weather_forecast_9h
+    attribute: time
+    on_value: [lvgl.label.update: { id: lbl_h3_time, text: !lambda return x; }]
+  - platform: homeassistant
+    id: h4_condition
+    entity_id: sensor.weather_forecast_12h
+    attribute: condition
+    on_value:
+      - script.execute: { id: set_weather_icon, mode: !lambda return x;, slot: 4 }
+  - platform: homeassistant
+    id: h4_time
+    entity_id: sensor.weather_forecast_12h
+    attribute: time
+    on_value: [lvgl.label.update: { id: lbl_h4_time, text: !lambda return x; }]
+  - platform: homeassistant
+    id: h5_condition
+    entity_id: sensor.weather_forecast_15h
+    attribute: condition
+    on_value:
+      - script.execute: { id: set_weather_icon, mode: !lambda return x;, slot: 5 }
+  - platform: homeassistant
+    id: h5_time
+    entity_id: sensor.weather_forecast_15h
+    attribute: time
+    on_value: [lvgl.label.update: { id: lbl_h5_time, text: !lambda return x; }]
+  - platform: homeassistant
+    id: h6_condition
+    entity_id: sensor.weather_forecast_18h
+    attribute: condition
+    on_value:
+      - script.execute: { id: set_weather_icon, mode: !lambda return x;, slot: 6 }
+  - platform: homeassistant
+    id: h6_time
+    entity_id: sensor.weather_forecast_18h
+    attribute: time
+    on_value: [lvgl.label.update: { id: lbl_h6_time, text: !lambda return x; }]
+  - platform: homeassistant
+    id: h7_condition
+    entity_id: sensor.weather_forecast_21h
+    attribute: condition
+    on_value:
+      - script.execute: { id: set_weather_icon, mode: !lambda return x;, slot: 7 }
+  - platform: homeassistant
+    id: h7_time
+    entity_id: sensor.weather_forecast_21h
+    attribute: time
+    on_value: [lvgl.label.update: { id: lbl_h7_time, text: !lambda return x; }]
+  - platform: homeassistant
+    id: h8_condition
+    entity_id: sensor.weather_forecast_24h
+    attribute: condition
+    on_value:
+      - script.execute: { id: set_weather_icon, mode: !lambda return x;, slot: 8 }
+  - platform: homeassistant
+    id: h8_time
+    entity_id: sensor.weather_forecast_24h
+    attribute: time
+    on_value: [lvgl.label.update: { id: lbl_h8_time, text: !lambda return x; }]
+
+  - platform: homeassistant
+    id: weather_now
+    entity_id: weather.forecast_home
+    on_value:
+      - script.execute: { id: set_weather_icon, mode: !lambda return x;, slot: 0 }
+
+  # --- EV page ---
+  - platform: homeassistant
+    id: ev_mode
+    entity_id: input_select.ev_charge_mode
+    on_value:
+      - script.execute:
+          id: ev_show_mode
+          mode: !lambda return x;
+
+  - platform: homeassistant
+    id: ev_status
+    entity_id: sensor.ev_charge_control
+    attribute: status
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_status
+          text: !lambda return x;
+
+  - platform: homeassistant
+    id: ev_decision
+    entity_id: sensor.ev_charge_control
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_status
+          text_color: !lambda 'return x == "charge" ? lv_color_hex(0x2ECC71) : lv_color_hex(0xFFFFFF);'
+
+  - platform: homeassistant
+    id: ev_slots
+    entity_id: sensor.ev_charge_control
+    attribute: slots
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_slots
+          text: !lambda 'return x.empty() ? std::string("Charging slots: –") : "Charging slots " + x;'
+
+  - platform: homeassistant
+    id: ev_default_slots
+    entity_id: sensor.ev_charge_control
+    attribute: default_slots
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_limit_slots
+          text: !lambda |-
+            if (x.empty()) return std::string("Charging slots: none below the price limit before ") + id(ev_default_time).state;
+            return "Charging slots " + x;
+
+  - platform: homeassistant
+    id: ev_default_time
+    entity_id: sensor.ev_charge_control
+    attribute: default_time
+    on_value:
+      - script.execute: ev_limit_estimate
+
+  - platform: homeassistant
+    id: ev_ready
+    entity_id: input_datetime.ev_ready_time
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_ready
+          text: !lambda 'return x.substr(0, 5);'
+
+  - platform: homeassistant
+    id: ev_car_state
+    entity_id: sensor.${charger}_car_state
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_car
+          text: !lambda |-
+            if (x == "Idle") return std::string("Not plugged in");
+            if (x == "Charging") return std::string("Charging");
+            if (x == "WaitCar") return std::string("Waiting for car");
+            if (x == "Complete") return std::string("Plugged in, idle");
+            if (x == "Error") return std::string("Error");
+            return x;
+
+
+sensor:
+  - platform: homeassistant
+    id: t_outdoor
+    entity_id: sensor.ruuvi_outdoor_temperature
+    on_value:
+      - lvgl.label.update:
+          id: lbl_outdoor
+          text: !lambda 'return std::isnan(x) ? std::string("--°") : str_sprintf("%.1f°", x);'
+
+  - platform: homeassistant
+    id: d_high
+    entity_id: sensor.weather_today_high
+    on_value: &update_today
+      - lvgl.label.update:
+          id: lbl_today
+          text: !lambda |-
+            auto f = [](float v, const char *fmt) { return std::isnan(v) ? std::string("--") : str_sprintf(fmt, v); };
+            return "High " + f(id(d_high).state, "%.0f°") + "  ·  Low " + f(id(d_low).state, "%.0f°") +
+                   "  ·  Rain " + f(id(d_rain).state, "%.1f mm") + "  ·  Wind " + f(id(d_wind).state, "%.0f m/s");
+  - platform: homeassistant
+    id: d_low
+    entity_id: sensor.weather_today_low
+    on_value: *update_today
+  - platform: homeassistant
+    id: d_rain
+    entity_id: sensor.weather_today_precipitation
+    on_value: *update_today
+  - platform: homeassistant
+    id: d_wind
+    entity_id: sensor.weather_today_wind
+    on_value: *update_today
+
+  # --- 24 h forecast: temperature, rain, feels like ---
+  - platform: homeassistant
+    id: h1_temp
+    entity_id: sensor.weather_forecast_3h
+    on_value: [lvgl.label.update: { id: lbl_h1_temp, text: !lambda 'return std::isnan(x) ? std::string("--°") : str_sprintf("%.0f°", x);' }]
+  - platform: homeassistant
+    id: h1_rain
+    entity_id: sensor.weather_forecast_3h
+    attribute: precipitation
+    on_value: [lvgl.label.update: { id: lbl_h1_rain, text: !lambda 'return std::isnan(x) ? std::string("-- mm") : str_sprintf("%.1f mm", x);' }]
+  - platform: homeassistant
+    id: h1_feels
+    entity_id: sensor.weather_forecast_3h
+    attribute: feels_like
+    on_value: [lvgl.label.update: { id: lbl_h1_feels, text: !lambda 'return std::isnan(x) ? std::string("") : str_sprintf("feels %.0f°", x);' }]
+  - platform: homeassistant
+    id: h2_temp
+    entity_id: sensor.weather_forecast_6h
+    on_value: [lvgl.label.update: { id: lbl_h2_temp, text: !lambda 'return std::isnan(x) ? std::string("--°") : str_sprintf("%.0f°", x);' }]
+  - platform: homeassistant
+    id: h2_rain
+    entity_id: sensor.weather_forecast_6h
+    attribute: precipitation
+    on_value: [lvgl.label.update: { id: lbl_h2_rain, text: !lambda 'return std::isnan(x) ? std::string("-- mm") : str_sprintf("%.1f mm", x);' }]
+  - platform: homeassistant
+    id: h2_feels
+    entity_id: sensor.weather_forecast_6h
+    attribute: feels_like
+    on_value: [lvgl.label.update: { id: lbl_h2_feels, text: !lambda 'return std::isnan(x) ? std::string("") : str_sprintf("feels %.0f°", x);' }]
+  - platform: homeassistant
+    id: h3_temp
+    entity_id: sensor.weather_forecast_9h
+    on_value: [lvgl.label.update: { id: lbl_h3_temp, text: !lambda 'return std::isnan(x) ? std::string("--°") : str_sprintf("%.0f°", x);' }]
+  - platform: homeassistant
+    id: h3_rain
+    entity_id: sensor.weather_forecast_9h
+    attribute: precipitation
+    on_value: [lvgl.label.update: { id: lbl_h3_rain, text: !lambda 'return std::isnan(x) ? std::string("-- mm") : str_sprintf("%.1f mm", x);' }]
+  - platform: homeassistant
+    id: h3_feels
+    entity_id: sensor.weather_forecast_9h
+    attribute: feels_like
+    on_value: [lvgl.label.update: { id: lbl_h3_feels, text: !lambda 'return std::isnan(x) ? std::string("") : str_sprintf("feels %.0f°", x);' }]
+  - platform: homeassistant
+    id: h4_temp
+    entity_id: sensor.weather_forecast_12h
+    on_value: [lvgl.label.update: { id: lbl_h4_temp, text: !lambda 'return std::isnan(x) ? std::string("--°") : str_sprintf("%.0f°", x);' }]
+  - platform: homeassistant
+    id: h4_rain
+    entity_id: sensor.weather_forecast_12h
+    attribute: precipitation
+    on_value: [lvgl.label.update: { id: lbl_h4_rain, text: !lambda 'return std::isnan(x) ? std::string("-- mm") : str_sprintf("%.1f mm", x);' }]
+  - platform: homeassistant
+    id: h4_feels
+    entity_id: sensor.weather_forecast_12h
+    attribute: feels_like
+    on_value: [lvgl.label.update: { id: lbl_h4_feels, text: !lambda 'return std::isnan(x) ? std::string("") : str_sprintf("feels %.0f°", x);' }]
+  - platform: homeassistant
+    id: h5_temp
+    entity_id: sensor.weather_forecast_15h
+    on_value: [lvgl.label.update: { id: lbl_h5_temp, text: !lambda 'return std::isnan(x) ? std::string("--°") : str_sprintf("%.0f°", x);' }]
+  - platform: homeassistant
+    id: h5_rain
+    entity_id: sensor.weather_forecast_15h
+    attribute: precipitation
+    on_value: [lvgl.label.update: { id: lbl_h5_rain, text: !lambda 'return std::isnan(x) ? std::string("-- mm") : str_sprintf("%.1f mm", x);' }]
+  - platform: homeassistant
+    id: h5_feels
+    entity_id: sensor.weather_forecast_15h
+    attribute: feels_like
+    on_value: [lvgl.label.update: { id: lbl_h5_feels, text: !lambda 'return std::isnan(x) ? std::string("") : str_sprintf("feels %.0f°", x);' }]
+  - platform: homeassistant
+    id: h6_temp
+    entity_id: sensor.weather_forecast_18h
+    on_value: [lvgl.label.update: { id: lbl_h6_temp, text: !lambda 'return std::isnan(x) ? std::string("--°") : str_sprintf("%.0f°", x);' }]
+  - platform: homeassistant
+    id: h6_rain
+    entity_id: sensor.weather_forecast_18h
+    attribute: precipitation
+    on_value: [lvgl.label.update: { id: lbl_h6_rain, text: !lambda 'return std::isnan(x) ? std::string("-- mm") : str_sprintf("%.1f mm", x);' }]
+  - platform: homeassistant
+    id: h6_feels
+    entity_id: sensor.weather_forecast_18h
+    attribute: feels_like
+    on_value: [lvgl.label.update: { id: lbl_h6_feels, text: !lambda 'return std::isnan(x) ? std::string("") : str_sprintf("feels %.0f°", x);' }]
+  - platform: homeassistant
+    id: h7_temp
+    entity_id: sensor.weather_forecast_21h
+    on_value: [lvgl.label.update: { id: lbl_h7_temp, text: !lambda 'return std::isnan(x) ? std::string("--°") : str_sprintf("%.0f°", x);' }]
+  - platform: homeassistant
+    id: h7_rain
+    entity_id: sensor.weather_forecast_21h
+    attribute: precipitation
+    on_value: [lvgl.label.update: { id: lbl_h7_rain, text: !lambda 'return std::isnan(x) ? std::string("-- mm") : str_sprintf("%.1f mm", x);' }]
+  - platform: homeassistant
+    id: h7_feels
+    entity_id: sensor.weather_forecast_21h
+    attribute: feels_like
+    on_value: [lvgl.label.update: { id: lbl_h7_feels, text: !lambda 'return std::isnan(x) ? std::string("") : str_sprintf("feels %.0f°", x);' }]
+  - platform: homeassistant
+    id: h8_temp
+    entity_id: sensor.weather_forecast_24h
+    on_value: [lvgl.label.update: { id: lbl_h8_temp, text: !lambda 'return std::isnan(x) ? std::string("--°") : str_sprintf("%.0f°", x);' }]
+  - platform: homeassistant
+    id: h8_rain
+    entity_id: sensor.weather_forecast_24h
+    attribute: precipitation
+    on_value: [lvgl.label.update: { id: lbl_h8_rain, text: !lambda 'return std::isnan(x) ? std::string("-- mm") : str_sprintf("%.1f mm", x);' }]
+  - platform: homeassistant
+    id: h8_feels
+    entity_id: sensor.weather_forecast_24h
+    attribute: feels_like
+    on_value: [lvgl.label.update: { id: lbl_h8_feels, text: !lambda 'return std::isnan(x) ? std::string("") : str_sprintf("feels %.0f°", x);' }]
+
+  - platform: homeassistant
+    id: t_feels
+    entity_id: sensor.outdoor_feels_like
+    on_value:
+      - lvgl.label.update:
+          id: lbl_feels
+          text: !lambda 'return std::isnan(x) ? std::string("") : str_sprintf("Feels like %.0f°", x);'
+
+  # --- Indoor air (Ruuvi sensors) ---
+  - platform: homeassistant
+    id: r0_t
+    entity_id: sensor.ruuvi_living_room_temperature
+    on_value: [lvgl.label.update: { id: lbl_r0_t, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f°", x);' }]
+  - platform: homeassistant
+    id: r0_h
+    entity_id: sensor.ruuvi_living_room_humidity
+    on_value: [lvgl.label.update: { id: lbl_r0_h, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f %%", x);' }]
+  - platform: homeassistant
+    id: r0_c
+    entity_id: sensor.ruuvi_living_room_carbon_dioxide
+    on_value:
+      - lvgl.label.update:
+          id: lbl_r0_c
+          text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f ppm", x);'
+          text_color: !lambda 'return x > 1200 ? lv_color_hex(0xFF5252) : x > 900 ? lv_color_hex(0xFF9F43) : lv_color_hex(0x8A96A3);'
+  - platform: homeassistant
+    id: r1_t
+    entity_id: sensor.ruuvi_den_temperature
+    on_value: [lvgl.label.update: { id: lbl_r1_t, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f°", x);' }]
+  - platform: homeassistant
+    id: r1_h
+    entity_id: sensor.ruuvi_den_humidity
+    on_value: [lvgl.label.update: { id: lbl_r1_h, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f %%", x);' }]
+  - platform: homeassistant
+    id: r1_c
+    entity_id: sensor.ruuvi_den_carbon_dioxide
+    on_value:
+      - lvgl.label.update:
+          id: lbl_r1_c
+          text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f ppm", x);'
+          text_color: !lambda 'return x > 1200 ? lv_color_hex(0xFF5252) : x > 900 ? lv_color_hex(0xFF9F43) : lv_color_hex(0x8A96A3);'
+  - platform: homeassistant
+    id: r2_t
+    entity_id: sensor.ruuvi_bedroom_temperature
+    on_value: [lvgl.label.update: { id: lbl_r2_t, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f°", x);' }]
+  - platform: homeassistant
+    id: r2_h
+    entity_id: sensor.ruuvi_bedroom_humidity
+    on_value: [lvgl.label.update: { id: lbl_r2_h, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f %%", x);' }]
+  - platform: homeassistant
+    id: r3_t
+    entity_id: sensor.ruuvi_office_temperature
+    on_value: [lvgl.label.update: { id: lbl_r3_t, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f°", x);' }]
+  - platform: homeassistant
+    id: r3_h
+    entity_id: sensor.ruuvi_office_humidity
+    on_value: [lvgl.label.update: { id: lbl_r3_h, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f %%", x);' }]
+  - platform: homeassistant
+    id: r4_t
+    entity_id: sensor.ruuvi_kids_room_1_temperature
+    on_value: [lvgl.label.update: { id: lbl_r4_t, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f°", x);' }]
+  - platform: homeassistant
+    id: r4_h
+    entity_id: sensor.ruuvi_kids_room_1_humidity
+    on_value: [lvgl.label.update: { id: lbl_r4_h, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f %%", x);' }]
+  - platform: homeassistant
+    id: r5_t
+    entity_id: sensor.ruuvi_kids_room_2_temperature
+    on_value: [lvgl.label.update: { id: lbl_r5_t, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f°", x);' }]
+  - platform: homeassistant
+    id: r5_h
+    entity_id: sensor.ruuvi_kids_room_2_humidity
+    on_value: [lvgl.label.update: { id: lbl_r5_h, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f %%", x);' }]
+  - platform: homeassistant
+    id: r6_t
+    entity_id: sensor.ruuvi_bathroom_temperature
+    on_value: [lvgl.label.update: { id: lbl_r6_t, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f°", x);' }]
+  - platform: homeassistant
+    id: r6_h
+    entity_id: sensor.ruuvi_bathroom_humidity
+    on_value: [lvgl.label.update: { id: lbl_r6_h, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f %%", x);' }]
+  - platform: homeassistant
+    id: r7_t
+    entity_id: sensor.ruuvi_toilet_temperature
+    on_value: [lvgl.label.update: { id: lbl_r7_t, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f°", x);' }]
+  - platform: homeassistant
+    id: r7_h
+    entity_id: sensor.ruuvi_toilet_humidity
+    on_value: [lvgl.label.update: { id: lbl_r7_h, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f %%", x);' }]
+  - platform: homeassistant
+    id: r8_t
+    entity_id: sensor.ruuvi_storage_temperature
+    on_value: [lvgl.label.update: { id: lbl_r8_t, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f°", x);' }]
+  - platform: homeassistant
+    id: r8_h
+    entity_id: sensor.ruuvi_storage_humidity
+    on_value: [lvgl.label.update: { id: lbl_r8_h, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f %%", x);' }]
+  - platform: homeassistant
+    id: r9_t
+    entity_id: sensor.ruuvi_crawl_space_temperature
+    on_value: [lvgl.label.update: { id: lbl_r9_t, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f°", x);' }]
+  - platform: homeassistant
+    id: r9_h
+    entity_id: sensor.ruuvi_crawl_space_humidity
+    on_value: [lvgl.label.update: { id: lbl_r9_h, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f %%", x);' }]
+
+  # --- EV page ---
+  - platform: homeassistant
+    id: ev_price
+    entity_id: sensor.nordpool_kwh_fi_eur_3_095_0255
+    filters:
+      - multiply: 100
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_price
+          text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f", x);'
+      - script.execute: ev_price_color
+
+  - platform: homeassistant
+    id: ev_limit
+    entity_id: input_number.ev_price_limit
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_limit
+          text: !lambda 'return std::isnan(x) ? std::string("-- c") : str_sprintf("%.1f c", x);'
+      - script.execute: ev_price_color
+
+  - platform: homeassistant
+    id: ev_target
+    entity_id: input_number.ev_target_pct
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_target
+          text: !lambda 'return str_sprintf("%.0f %%", x);'
+      - lvgl.label.update:
+          id: lbl_ev_limit_target
+          text: !lambda |-
+            if (std::isnan(x)) return std::string("Charges up to the target level. This is the default mode that the other modes return to.");
+            return str_sprintf("Charges up to the target level of %.0f %%. This is the default mode that the other modes return to.", x);
+
+  # Estimated range (car integration, e.g. MySkoda)
+  - platform: homeassistant
+    id: ev_range
+    entity_id: sensor.${car}_battery_range
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_range
+          text: !lambda 'return std::isnan(x) ? std::string("Range -- km") : str_sprintf("Range %.0f km", x);'
+
+  # Battery level (car integration, e.g. MySkoda)
+  - platform: homeassistant
+    id: ev_soc
+    entity_id: sensor.${car}_battery_state_of_charge
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_warning
+          text: !lambda 'return std::isnan(x) ? std::string("Charge!") : str_sprintf("Battery %.0f %%", x);'
+      - lvgl.label.update:
+          id: lbl_ev_soc
+          text: !lambda 'return std::isnan(x) ? std::string("-- %") : str_sprintf("%.0f %%", x);'
+          text_color: !lambda 'return (!std::isnan(x) && x < 20) ? lv_color_hex(0xFF9F43) : lv_color_hex(0xFFFFFF);'
+
+  - platform: homeassistant
+    id: ev_default_estimate
+    entity_id: sensor.ev_charge_control
+    attribute: default_estimate_pct
+    on_value:
+      - script.execute: ev_limit_estimate
+
+  - platform: homeassistant
+    id: ev_cost_estimate
+    entity_id: sensor.ev_charge_control
+    attribute: estimate_eur
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_cost
+          text: !lambda 'return str_sprintf("Estimated cost %.2f €", x);'
+
+  # Total house power from the P1 meter
+  - platform: homeassistant
+    id: ev_house
+    entity_id: sensor.p1_meter_power
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_house
+          text: !lambda |-
+            if (std::isnan(id(ev_house).state)) return std::string("House load -- kW");
+            return str_sprintf("House load %.1f kW", id(ev_house).state / 1000.0f);
+# ---------------------------------------------------------------------
+#  User interface
+# ---------------------------------------------------------------------
+lvgl:
+  id: lvgl_comp
+  displays: [lcd]
+  touchscreens: [touch]
+  rotation: 90               # landscape, USB-C on the right (upside down → 270)
+  buffer_size: 25%
+  bg_color: c_bg
+  text_color: 0xFFFFFF
+  text_font: f_s
+  on_idle:
+    timeout: ${idle_timeout}
+    then:
+      - light.turn_off: backlight
+      - lambda: 'id(camera_mode) = 0;'
+      - lvgl.page.show: page_home
+      - script.execute: { id: highlight_nav, i: 0 }
+      - lvgl.pause:
+
+  style_definitions:
+    - id: card
+      bg_color: c_card
+      bg_opa: COVER
+      text_color: 0xFFFFFF
+      radius: 20
+      border_width: 0
+      pad_all: 20
+    - id: column
+      bg_color: c_card
+      bg_opa: COVER
+      text_color: 0xFFFFFF
+      radius: 16
+      border_width: 0
+      pad_all: 8
+
+    - id: ev_panel
+      bg_color: ev_card
+      bg_opa: COVER
+      text_color: 0xFFFFFF
+      radius: 20
+      border_width: 0
+      pad_all: 20
+    - id: ev_mode_button
+      bg_color: ev_btn
+      bg_opa: COVER
+      text_color: 0xFFFFFF
+      radius: 20
+      border_width: 3
+      border_color: ev_btn
+    - id: ev_small_button
+      bg_color: ev_btn
+      bg_opa: COVER
+      text_color: 0xFFFFFF
+      radius: 40
+      border_width: 0
+
+  # The left navigation bar and top bar are shown on every page.
+  # Content area: x 136–1264, y 80–704.
+  top_layer:
+    widgets:
+      - label:
+          id: lbl_clock
+          x: 140
+          y: 14
+          text_font: f_clock
+          text: "--:--"
+      - label:
+          id: lbl_date
+          align: TOP_RIGHT
+          x: -18
+          y: 26
+          text_color: c_dim
+          text: ""
+      - obj:
+          id: nav_bar
+          x: 0
+          y: 0
+          width: 120
+          height: 720
+          bg_color: 0x0A0D10
+          bg_opa: COVER
+          radius: 0
+          border_width: 0
+          pad_all: 0
+          scrollable: false
+          widgets:
+            - button:
+                x: 0
+                y: 20
+                width: 120
+                height: 150
+                bg_opa: TRANSP
+                shadow_width: 0
+                on_click:
+                  - lvgl.page.show: page_home
+                  - script.execute: { id: highlight_nav, i: 0 }
+                widgets:
+                  - label: { id: nav_home, align: TOP_MID, y: 22, text_font: f_icon, text_color: c_on, text: "\U000F02DC" }
+                  - label: { align: BOTTOM_MID, y: -18, text_font: f_small, text_color: c_dim, text: "Home" }
+            - button:
+                x: 0
+                y: 190
+                width: 120
+                height: 150
+                bg_opa: TRANSP
+                shadow_width: 0
+                on_click:
+                  - lvgl.page.show: page_air
+                  - script.execute: { id: highlight_nav, i: 1 }
+                widgets:
+                  - label: { id: nav_air, align: TOP_MID, y: 22, text_font: f_icon, text_color: c_dim, text: "\U000F050F" }
+                  - label: { align: BOTTOM_MID, y: -18, text_font: f_small, text_color: c_dim, text: "Air" }
+            - button:
+                x: 0
+                y: 360
+                width: 120
+                height: 150
+                bg_opa: TRANSP
+                shadow_width: 0
+                on_click:
+                  - lvgl.page.show: page_ev
+                  - script.execute: { id: highlight_nav, i: 2 }
+                widgets:
+                  - label: { id: nav_ev, align: TOP_MID, y: 22, text_font: f_icon, text_color: c_dim, text: "\U000F0B6C" }
+                  - label: { align: BOTTOM_MID, y: -18, text_font: f_small, text_color: c_dim, text: "EV" }
+            - button:
+                x: 0
+                y: 530
+                width: 120
+                height: 150
+                bg_opa: TRANSP
+                shadow_width: 0
+                on_click:
+                  - lambda: 'id(camera_mode) = 1;'
+                  - lvgl.page.show: page_cameras
+                  - script.execute: { id: highlight_nav, i: 3 }
+                widgets:
+                  - label: { id: nav_cameras, align: TOP_MID, y: 22, text_font: f_icon, text_color: c_dim, text: "\U000F07AE" }
+                  - label: { align: BOTTOM_MID, y: -18, text_font: f_small, text_color: c_dim, text: "Cameras" }
+
+  pages:
+    # ================= Home =================
+    - id: page_home
+      bg_color: c_bg
+      scrollable: false
+      widgets:
+        # --- Weather now ---
+        - obj:
+            styles: card
+            x: 136
+            y: 80
+            width: 700
+            height: 300
+            scrollable: false
+            pad_all: 24
+            widgets:
+              - label: { id: ico_now, x: 0, y: 0, text_font: f_weather_large, text: "\U000F0F2F" }
+              - label: { id: lbl_outdoor, x: 170, y: -6, text_font: f_xl, text: "--°" }
+              - label: { id: lbl_condition_now, x: 176, y: 146, text_font: f_m, text_color: c_dim, text: "–" }
+              - label: { id: lbl_feels, x: 176, y: 186, text_color: c_dim, text: "" }
+              # Charging warning: shown only when binary_sensor.ev_charge_warning is on
+              - obj:
+                  id: badge_ev_warning
+                  hidden: true
+                  align: TOP_RIGHT
+                  width: 116
+                  height: 112
+                  bg_color: 0x3A1414
+                  bg_opa: COVER
+                  border_width: 2
+                  border_color: c_alarm
+                  radius: 16
+                  pad_all: 4
+                  scrollable: false
+                  on_click:
+                    - lvgl.page.show: page_ev
+                    - script.execute: { id: highlight_nav, i: 2 }
+                  widgets:
+                    - label: { align: TOP_MID, y: 4, text_font: f_icon, text_color: c_alarm, text: "\U000F0B6C" }
+                    - label: { id: lbl_ev_warning, align: BOTTOM_MID, y: -6, text_font: f_small, text_color: c_alarm, text: "Charge!" }
+              - label:
+                  id: lbl_today
+                  align: BOTTOM_LEFT
+                  width: 652
+                  long_mode: DOT
+                  text_color: c_dim
+                  text: "High --  ·  Low --"
+
+        # --- Clock ---
+        - obj:
+            styles: card
+            x: 852
+            y: 80
+            width: 412
+            height: 300
+            scrollable: false
+            widgets:
+              - label: { id: lbl_big_clock, align: TOP_MID, y: 10, text_font: f_xl, text: "--:--" }
+              - label: { id: lbl_big_date, align: BOTTOM_MID, y: -16, text_font: f_m, text_color: c_dim, text: "" }
+
+        # --- 24 h forecast, every 3 h ---
+        - obj:
+            styles: column
+            x: 136
+            y: 396
+            width: 127
+            height: 308
+            scrollable: false
+            widgets:
+              - label: { id: lbl_h1_time, align: TOP_MID, y: 10, text_color: c_dim, text: "--:--" }
+              - label: { id: ico_h1, align: TOP_MID, y: 50, text_font: f_weather_small, text: "\U000F0F2F" }
+              - label: { id: lbl_h1_temp, align: TOP_MID, y: 140, text_font: f_m, text: "--°" }
+              - label: { id: lbl_h1_feels, align: TOP_MID, y: 190, text_font: f_small, text_color: c_dim, text: "" }
+              - label: { id: lbl_h1_rain, align: BOTTOM_MID, y: -12, text_font: f_small, text_color: c_dim, text: "-- mm" }
+        - obj:
+            styles: column
+            x: 279
+            y: 396
+            width: 127
+            height: 308
+            scrollable: false
+            widgets:
+              - label: { id: lbl_h2_time, align: TOP_MID, y: 10, text_color: c_dim, text: "--:--" }
+              - label: { id: ico_h2, align: TOP_MID, y: 50, text_font: f_weather_small, text: "\U000F0F2F" }
+              - label: { id: lbl_h2_temp, align: TOP_MID, y: 140, text_font: f_m, text: "--°" }
+              - label: { id: lbl_h2_feels, align: TOP_MID, y: 190, text_font: f_small, text_color: c_dim, text: "" }
+              - label: { id: lbl_h2_rain, align: BOTTOM_MID, y: -12, text_font: f_small, text_color: c_dim, text: "-- mm" }
+        - obj:
+            styles: column
+            x: 422
+            y: 396
+            width: 127
+            height: 308
+            scrollable: false
+            widgets:
+              - label: { id: lbl_h3_time, align: TOP_MID, y: 10, text_color: c_dim, text: "--:--" }
+              - label: { id: ico_h3, align: TOP_MID, y: 50, text_font: f_weather_small, text: "\U000F0F2F" }
+              - label: { id: lbl_h3_temp, align: TOP_MID, y: 140, text_font: f_m, text: "--°" }
+              - label: { id: lbl_h3_feels, align: TOP_MID, y: 190, text_font: f_small, text_color: c_dim, text: "" }
+              - label: { id: lbl_h3_rain, align: BOTTOM_MID, y: -12, text_font: f_small, text_color: c_dim, text: "-- mm" }
+        - obj:
+            styles: column
+            x: 565
+            y: 396
+            width: 127
+            height: 308
+            scrollable: false
+            widgets:
+              - label: { id: lbl_h4_time, align: TOP_MID, y: 10, text_color: c_dim, text: "--:--" }
+              - label: { id: ico_h4, align: TOP_MID, y: 50, text_font: f_weather_small, text: "\U000F0F2F" }
+              - label: { id: lbl_h4_temp, align: TOP_MID, y: 140, text_font: f_m, text: "--°" }
+              - label: { id: lbl_h4_feels, align: TOP_MID, y: 190, text_font: f_small, text_color: c_dim, text: "" }
+              - label: { id: lbl_h4_rain, align: BOTTOM_MID, y: -12, text_font: f_small, text_color: c_dim, text: "-- mm" }
+        - obj:
+            styles: column
+            x: 708
+            y: 396
+            width: 127
+            height: 308
+            scrollable: false
+            widgets:
+              - label: { id: lbl_h5_time, align: TOP_MID, y: 10, text_color: c_dim, text: "--:--" }
+              - label: { id: ico_h5, align: TOP_MID, y: 50, text_font: f_weather_small, text: "\U000F0F2F" }
+              - label: { id: lbl_h5_temp, align: TOP_MID, y: 140, text_font: f_m, text: "--°" }
+              - label: { id: lbl_h5_feels, align: TOP_MID, y: 190, text_font: f_small, text_color: c_dim, text: "" }
+              - label: { id: lbl_h5_rain, align: BOTTOM_MID, y: -12, text_font: f_small, text_color: c_dim, text: "-- mm" }
+        - obj:
+            styles: column
+            x: 851
+            y: 396
+            width: 127
+            height: 308
+            scrollable: false
+            widgets:
+              - label: { id: lbl_h6_time, align: TOP_MID, y: 10, text_color: c_dim, text: "--:--" }
+              - label: { id: ico_h6, align: TOP_MID, y: 50, text_font: f_weather_small, text: "\U000F0F2F" }
+              - label: { id: lbl_h6_temp, align: TOP_MID, y: 140, text_font: f_m, text: "--°" }
+              - label: { id: lbl_h6_feels, align: TOP_MID, y: 190, text_font: f_small, text_color: c_dim, text: "" }
+              - label: { id: lbl_h6_rain, align: BOTTOM_MID, y: -12, text_font: f_small, text_color: c_dim, text: "-- mm" }
+        - obj:
+            styles: column
+            x: 994
+            y: 396
+            width: 127
+            height: 308
+            scrollable: false
+            widgets:
+              - label: { id: lbl_h7_time, align: TOP_MID, y: 10, text_color: c_dim, text: "--:--" }
+              - label: { id: ico_h7, align: TOP_MID, y: 50, text_font: f_weather_small, text: "\U000F0F2F" }
+              - label: { id: lbl_h7_temp, align: TOP_MID, y: 140, text_font: f_m, text: "--°" }
+              - label: { id: lbl_h7_feels, align: TOP_MID, y: 190, text_font: f_small, text_color: c_dim, text: "" }
+              - label: { id: lbl_h7_rain, align: BOTTOM_MID, y: -12, text_font: f_small, text_color: c_dim, text: "-- mm" }
+        - obj:
+            styles: column
+            x: 1137
+            y: 396
+            width: 127
+            height: 308
+            scrollable: false
+            widgets:
+              - label: { id: lbl_h8_time, align: TOP_MID, y: 10, text_color: c_dim, text: "--:--" }
+              - label: { id: ico_h8, align: TOP_MID, y: 50, text_font: f_weather_small, text: "\U000F0F2F" }
+              - label: { id: lbl_h8_temp, align: TOP_MID, y: 140, text_font: f_m, text: "--°" }
+              - label: { id: lbl_h8_feels, align: TOP_MID, y: 190, text_font: f_small, text_color: c_dim, text: "" }
+              - label: { id: lbl_h8_rain, align: BOTTOM_MID, y: -12, text_font: f_small, text_color: c_dim, text: "-- mm" }
+
+    # ================= Indoor air =================
+    - id: page_air
+      bg_color: c_bg
+      scrollable: false
+      widgets:
+        - label: { x: 156, y: 86, text_font: f_m, text: "Indoor air" }
+        - label: { x: 356, y: 92, width: 110, text_align: RIGHT, text_color: c_dim, text: "°C" }
+        - label: { x: 476, y: 92, width: 76, text_align: RIGHT, text_color: c_dim, text: "RH" }
+        - label: { x: 556, y: 92, width: 116, text_align: RIGHT, text_color: c_dim, text: "CO2" }
+        - label: { x: 928, y: 92, width: 110, text_align: RIGHT, text_color: c_dim, text: "°C" }
+        - label: { x: 1048, y: 92, width: 76, text_align: RIGHT, text_color: c_dim, text: "RH" }
+        - label: { x: 1128, y: 92, width: 116, text_align: RIGHT, text_color: c_dim, text: "CO2" }
+        - obj:
+            styles: card
+            x: 136
+            y: 130
+            width: 556
+            height: 103
+            pad_top: 0
+            pad_bottom: 0
+            scrollable: false
+            widgets:
+              - label: { align: LEFT_MID, text_font: f_m, text: "Living room" }
+              - label: { id: lbl_r0_t, align: LEFT_MID, x: 200, width: 110, text_align: RIGHT, text_font: f_m, text: "--" }
+              - label: { id: lbl_r0_h, align: LEFT_MID, x: 320, width: 76, text_align: RIGHT, text_color: c_dim, text: "--" }
+              - label: { id: lbl_r0_c, align: LEFT_MID, x: 400, width: 116, text_align: RIGHT, text_color: c_dim, text: "--" }
+        - obj:
+            styles: card
+            x: 136
+            y: 245
+            width: 556
+            height: 103
+            pad_top: 0
+            pad_bottom: 0
+            scrollable: false
+            widgets:
+              - label: { align: LEFT_MID, text_font: f_m, text: "Den" }
+              - label: { id: lbl_r1_t, align: LEFT_MID, x: 200, width: 110, text_align: RIGHT, text_font: f_m, text: "--" }
+              - label: { id: lbl_r1_h, align: LEFT_MID, x: 320, width: 76, text_align: RIGHT, text_color: c_dim, text: "--" }
+              - label: { id: lbl_r1_c, align: LEFT_MID, x: 400, width: 116, text_align: RIGHT, text_color: c_dim, text: "--" }
+        - obj:
+            styles: card
+            x: 136
+            y: 360
+            width: 556
+            height: 103
+            pad_top: 0
+            pad_bottom: 0
+            scrollable: false
+            widgets:
+              - label: { align: LEFT_MID, text_font: f_m, text: "Bedroom" }
+              - label: { id: lbl_r2_t, align: LEFT_MID, x: 200, width: 110, text_align: RIGHT, text_font: f_m, text: "--" }
+              - label: { id: lbl_r2_h, align: LEFT_MID, x: 320, width: 76, text_align: RIGHT, text_color: c_dim, text: "--" }
+              - label: { id: lbl_r2_c, align: LEFT_MID, x: 400, width: 116, text_align: RIGHT, text_color: c_dim, text: "" }
+        - obj:
+            styles: card
+            x: 136
+            y: 475
+            width: 556
+            height: 103
+            pad_top: 0
+            pad_bottom: 0
+            scrollable: false
+            widgets:
+              - label: { align: LEFT_MID, text_font: f_m, text: "Office" }
+              - label: { id: lbl_r3_t, align: LEFT_MID, x: 200, width: 110, text_align: RIGHT, text_font: f_m, text: "--" }
+              - label: { id: lbl_r3_h, align: LEFT_MID, x: 320, width: 76, text_align: RIGHT, text_color: c_dim, text: "--" }
+              - label: { id: lbl_r3_c, align: LEFT_MID, x: 400, width: 116, text_align: RIGHT, text_color: c_dim, text: "" }
+        - obj:
+            styles: card
+            x: 136
+            y: 590
+            width: 556
+            height: 103
+            pad_top: 0
+            pad_bottom: 0
+            scrollable: false
+            widgets:
+              - label: { align: LEFT_MID, text_font: f_m, text: "Kids room 1" }
+              - label: { id: lbl_r4_t, align: LEFT_MID, x: 200, width: 110, text_align: RIGHT, text_font: f_m, text: "--" }
+              - label: { id: lbl_r4_h, align: LEFT_MID, x: 320, width: 76, text_align: RIGHT, text_color: c_dim, text: "--" }
+              - label: { id: lbl_r4_c, align: LEFT_MID, x: 400, width: 116, text_align: RIGHT, text_color: c_dim, text: "" }
+        - obj:
+            styles: card
+            x: 708
+            y: 130
+            width: 556
+            height: 103
+            pad_top: 0
+            pad_bottom: 0
+            scrollable: false
+            widgets:
+              - label: { align: LEFT_MID, text_font: f_m, text: "Kids room 2" }
+              - label: { id: lbl_r5_t, align: LEFT_MID, x: 200, width: 110, text_align: RIGHT, text_font: f_m, text: "--" }
+              - label: { id: lbl_r5_h, align: LEFT_MID, x: 320, width: 76, text_align: RIGHT, text_color: c_dim, text: "--" }
+              - label: { id: lbl_r5_c, align: LEFT_MID, x: 400, width: 116, text_align: RIGHT, text_color: c_dim, text: "" }
+        - obj:
+            styles: card
+            x: 708
+            y: 245
+            width: 556
+            height: 103
+            pad_top: 0
+            pad_bottom: 0
+            scrollable: false
+            widgets:
+              - label: { align: LEFT_MID, text_font: f_m, text: "Bathroom" }
+              - label: { id: lbl_r6_t, align: LEFT_MID, x: 200, width: 110, text_align: RIGHT, text_font: f_m, text: "--" }
+              - label: { id: lbl_r6_h, align: LEFT_MID, x: 320, width: 76, text_align: RIGHT, text_color: c_dim, text: "--" }
+              - label: { id: lbl_r6_c, align: LEFT_MID, x: 400, width: 116, text_align: RIGHT, text_color: c_dim, text: "" }
+        - obj:
+            styles: card
+            x: 708
+            y: 360
+            width: 556
+            height: 103
+            pad_top: 0
+            pad_bottom: 0
+            scrollable: false
+            widgets:
+              - label: { align: LEFT_MID, text_font: f_m, text: "Toilet" }
+              - label: { id: lbl_r7_t, align: LEFT_MID, x: 200, width: 110, text_align: RIGHT, text_font: f_m, text: "--" }
+              - label: { id: lbl_r7_h, align: LEFT_MID, x: 320, width: 76, text_align: RIGHT, text_color: c_dim, text: "--" }
+              - label: { id: lbl_r7_c, align: LEFT_MID, x: 400, width: 116, text_align: RIGHT, text_color: c_dim, text: "" }
+        - obj:
+            styles: card
+            x: 708
+            y: 475
+            width: 556
+            height: 103
+            pad_top: 0
+            pad_bottom: 0
+            scrollable: false
+            widgets:
+              - label: { align: LEFT_MID, text_font: f_m, text: "Storage" }
+              - label: { id: lbl_r8_t, align: LEFT_MID, x: 200, width: 110, text_align: RIGHT, text_font: f_m, text: "--" }
+              - label: { id: lbl_r8_h, align: LEFT_MID, x: 320, width: 76, text_align: RIGHT, text_color: c_dim, text: "--" }
+              - label: { id: lbl_r8_c, align: LEFT_MID, x: 400, width: 116, text_align: RIGHT, text_color: c_dim, text: "" }
+        - obj:
+            styles: card
+            x: 708
+            y: 590
+            width: 556
+            height: 103
+            pad_top: 0
+            pad_bottom: 0
+            scrollable: false
+            widgets:
+              - label: { align: LEFT_MID, text_font: f_m, text: "Crawl space" }
+              - label: { id: lbl_r9_t, align: LEFT_MID, x: 200, width: 110, text_align: RIGHT, text_font: f_m, text: "--" }
+              - label: { id: lbl_r9_h, align: LEFT_MID, x: 320, width: 76, text_align: RIGHT, text_color: c_dim, text: "--" }
+              - label: { id: lbl_r9_c, align: LEFT_MID, x: 400, width: 116, text_align: RIGHT, text_color: c_dim, text: "" }
+
+    # ================= EV =================
+    - id: page_ev
+      bg_color: ev_bg
+      scrollable: false
+      widgets:
+        # ---------- Price and battery level (left column) ----------
+        - obj:
+            styles: ev_panel
+            x: 136
+            y: 80
+            width: 552
+            height: 236
+            scrollable: false
+            widgets:
+              - label:
+                  text_font: f_ev_m
+                  text: "Spot price"
+              - label:
+                  id: lbl_ev_car
+                  align: TOP_RIGHT
+                  text_font: f_ev_s
+                  text_color: ev_dim
+                  text: "–"
+              - label: { id: lbl_ev_price, x: 0, y: 36, text_font: f_ev_l, text: "--" }
+              - label: { id: lbl_ev_soc, align: TOP_RIGHT, y: 36, text_font: f_ev_l, text: "-- %" }
+              - label: { x: 0, y: 124, text_font: f_ev_s, text_color: ev_dim, text: "c/kWh now" }
+              - label: { align: TOP_RIGHT, y: 124, text_font: f_ev_s, text_color: ev_dim, text: "battery" }
+              - label:
+                  id: lbl_ev_range
+                  align: BOTTOM_RIGHT
+                  text_font: f_ev_m
+                  text: "Range -- km"
+
+        # ---------- Mode buttons ----------
+        - button:
+            id: btn_ev_now
+            styles: ev_mode_button
+            x: 136
+            y: 332
+            width: 173
+            height: 150
+            checkable: true
+            checked:
+              bg_color: ev_on
+              border_color: ev_on
+            on_click:
+              - script.execute: { id: ev_select_mode, mode: "Forced" }
+            widgets:
+              - label: { align: TOP_MID, y: 10, text_font: f_ev_ico, text: "\U000F0241" }
+              - label: { align: BOTTOM_MID, y: -10, text_font: f_ev_s, text: "Charge now" }
+        - button:
+            id: btn_ev_overnight
+            styles: ev_mode_button
+            x: 325
+            y: 332
+            width: 173
+            height: 150
+            checkable: true
+            checked:
+              bg_color: ev_on
+              border_color: ev_on
+            on_click:
+              - script.execute: { id: ev_select_mode, mode: "Overnight" }
+            widgets:
+              - label: { align: TOP_MID, y: 10, text_font: f_ev_ico, text: "\U000F0594" }
+              - label: { align: BOTTOM_MID, y: -10, text_font: f_ev_s, text: "Overnight" }
+        - button:
+            id: btn_ev_limit
+            styles: ev_mode_button
+            x: 515
+            y: 332
+            width: 173
+            height: 150
+            checkable: true
+            checked:
+              bg_color: ev_on
+              border_color: ev_on
+            on_click:
+              - script.execute: { id: ev_select_mode, mode: "Default" }
+            widgets:
+              - label: { align: TOP_MID, y: 10, text_font: f_ev_ico, text: "\U000F0114" }
+              - label: { align: BOTTOM_MID, y: -10, text_font: f_ev_s, text: "Price limit" }
+
+        # ---------- Current status ----------
+        - obj:
+            styles: ev_panel
+            x: 136
+            y: 498
+            width: 552
+            height: 96
+            scrollable: false
+            widgets:
+              - label:
+                  id: lbl_ev_status
+                  align: LEFT_MID
+                  width: 512
+                  long_mode: DOT
+                  text_font: f_ev_s
+                  text: "–"
+
+        # ---------- House load (P1) ----------
+        - obj:
+            styles: ev_panel
+            x: 136
+            y: 610
+            width: 552
+            height: 94
+            scrollable: false
+            widgets:
+              - label:
+                  id: lbl_ev_house
+                  align: LEFT_MID
+                  width: 512
+                  long_mode: DOT
+                  text_font: f_ev_s
+                  text_color: ev_dim
+                  text: "House load -- kW"
+
+        # ---------- Settings (right column): Charge now ----------
+        - obj:
+            id: card_ev_now
+            styles: ev_panel
+            hidden: true
+            x: 704
+            y: 80
+            width: 560
+            height: 624
+            scrollable: false
+            widgets:
+              - label: { text_font: f_ev_m, text_color: ev_dim, text: "Charge now" }
+              - label:
+                  y: 70
+                  width: 520
+                  long_mode: WRAP
+                  text_font: f_ev_m
+                  text: "Charging to full right away, regardless of price."
+              - label:
+                  y: 200
+                  width: 520
+                  long_mode: WRAP
+                  text_font: f_ev_s
+                  text_color: ev_dim
+                  text: "Returns to price limit mode automatically when the car is unplugged. Main fuse protection still applies."
+
+        # ---------- Settings: Overnight ----------
+        - obj:
+            id: card_ev_overnight
+            styles: ev_panel
+            hidden: true
+            x: 704
+            y: 80
+            width: 560
+            height: 624
+            scrollable: false
+            widgets:
+              - label: { text_font: f_ev_m, text_color: ev_dim, text: "Charge cheaply by morning" }
+              - label: { x: 0, y: 102, text_font: f_ev_m, text: "Ready by" }
+              - button:
+                  styles: ev_small_button
+                  x: 250
+                  y: 80
+                  width: 80
+                  height: 80
+                  on_click:
+                    - script.execute: { id: ev_adjust_time, minutes: -30 }
+                  widgets:
+                    - label: { align: CENTER, text_font: f_ev_ico, text: "\U000F0374" }
+              - label:
+                  id: lbl_ev_ready
+                  x: 334
+                  y: 102
+                  width: 100
+                  text_align: CENTER
+                  text_font: f_ev_m
+                  text: "--:--"
+              - button:
+                  styles: ev_small_button
+                  x: 438
+                  y: 80
+                  width: 80
+                  height: 80
+                  on_click:
+                    - script.execute: { id: ev_adjust_time, minutes: 30 }
+                  widgets:
+                    - label: { align: CENTER, text_font: f_ev_ico, text: "\U000F0415" }
+              - label: { x: 0, y: 212, text_font: f_ev_m, text: "Target" }
+              - button:
+                  styles: ev_small_button
+                  x: 250
+                  y: 190
+                  width: 80
+                  height: 80
+                  on_click:
+                    - script.execute:
+                        id: ev_adjust_number
+                        entity: "input_number.ev_target_pct"
+                        current: !lambda return id(ev_target).state;
+                        step: -5
+                        lo: 20
+                        hi: 100
+                  widgets:
+                    - label: { align: CENTER, text_font: f_ev_ico, text: "\U000F0374" }
+              - label:
+                  id: lbl_ev_target
+                  x: 334
+                  y: 212
+                  width: 100
+                  text_align: CENTER
+                  text_font: f_ev_m
+                  text: "-- %"
+              - button:
+                  styles: ev_small_button
+                  x: 438
+                  y: 190
+                  width: 80
+                  height: 80
+                  on_click:
+                    - script.execute:
+                        id: ev_adjust_number
+                        entity: "input_number.ev_target_pct"
+                        current: !lambda return id(ev_target).state;
+                        step: 5
+                        lo: 20
+                        hi: 100
+                  widgets:
+                    - label: { align: CENTER, text_font: f_ev_ico, text: "\U000F0415" }
+              - label:
+                  id: lbl_ev_slots
+                  x: 0
+                  y: 330
+                  width: 520
+                  long_mode: WRAP
+                  text_font: f_ev_s
+                  text: "Charging slots: –"
+              - label:
+                  id: lbl_ev_cost
+                  x: 0
+                  y: 430
+                  text_font: f_ev_s
+                  text_color: ev_dim
+                  text: "Estimated cost – €"
+
+        # ---------- Settings: Price limit ----------
+        - obj:
+            id: card_ev_limit
+            styles: ev_panel
+            hidden: true
+            x: 704
+            y: 80
+            width: 560
+            height: 624
+            scrollable: false
+            widgets:
+              - label: { text_font: f_ev_m, text_color: ev_dim, text: "Price limit" }
+              - label: { x: 0, y: 90, text_font: f_ev_m, text: "Charge when price is at most" }
+              - label:
+                  id: lbl_ev_limit
+                  x: 0
+                  y: 140
+                  text_font: f_ev_l
+                  text: "-- c"
+              - label:
+                  id: lbl_ev_limit_target
+                  x: 0
+                  y: 250
+                  width: 520
+                  long_mode: WRAP
+                  text_font: f_ev_s
+                  text_color: ev_dim
+                  text: "Charges up to the target level of -- %. This is the default mode that the other modes return to."
+              - label:
+                  id: lbl_ev_limit_slots
+                  x: 0
+                  y: 370
+                  width: 520
+                  long_mode: WRAP
+                  text_font: f_ev_s
+                  text: "Charging slots: –"
+              - label:
+                  id: lbl_ev_limit_estimate
+                  x: 0
+                  y: 470
+                  width: 520
+                  long_mode: WRAP
+                  text_font: f_ev_s
+                  text: "Estimated charge: –"
+
+    # ================= Cameras: grid =================
+    - id: page_cameras
+      bg_color: c_bg
+      scrollable: false
+      widgets:
+        - obj:
+            styles: column
+            x: 136
+            y: 80
+            width: 365
+            height: 304
+            pad_all: 6
+            scrollable: false
+            on_click:
+              - script.execute: { id: open_camera, name: "front_yard" }
+            widgets:
+              - image: { id: img_front_yard, align: TOP_MID, src: pic_front_yard, clickable: false }
+              - label: { align: BOTTOM_LEFT, x: 8, y: -16, text_font: f_m, text: "Front yard" }
+        - obj:
+            styles: column
+            x: 517
+            y: 80
+            width: 365
+            height: 304
+            pad_all: 6
+            scrollable: false
+            on_click:
+              - script.execute: { id: open_camera, name: "back_yard" }
+            widgets:
+              - image: { id: img_back_yard, align: TOP_MID, src: pic_back_yard, clickable: false }
+              - label: { align: BOTTOM_LEFT, x: 8, y: -16, text_font: f_m, text: "Back yard" }
+        - obj:
+            styles: column
+            x: 898
+            y: 80
+            width: 365
+            height: 304
+            pad_all: 6
+            scrollable: false
+            on_click:
+              - script.execute: { id: open_camera, name: "carport" }
+            widgets:
+              - image: { id: img_carport, align: TOP_MID, src: pic_carport, clickable: false }
+              - label: { align: BOTTOM_LEFT, x: 8, y: -16, text_font: f_m, text: "Carport" }
+        - obj:
+            styles: column
+            x: 136
+            y: 400
+            width: 365
+            height: 304
+            pad_all: 6
+            scrollable: false
+            on_click:
+              - script.execute: { id: open_camera, name: "shed" }
+            widgets:
+              - image: { id: img_shed, align: TOP_MID, src: pic_shed, clickable: false }
+              - label: { align: BOTTOM_LEFT, x: 8, y: -16, text_font: f_m, text: "Shed" }
+        - obj:
+            styles: column
+            x: 517
+            y: 400
+            width: 365
+            height: 304
+            pad_all: 6
+            scrollable: false
+            on_click:
+              - script.execute: { id: open_camera, name: "storage" }
+            widgets:
+              - image: { id: img_storage, align: TOP_MID, src: pic_storage, clickable: false }
+              - label: { align: BOTTOM_LEFT, x: 8, y: -16, text_font: f_m, text: "Storage" }
+        - obj:
+            styles: column
+            x: 898
+            y: 400
+            width: 365
+            height: 304
+            pad_all: 14
+            scrollable: false
+            widgets:
+              - label: { text_color: c_dim, text: "Latest detections" }
+              - label:
+                  id: lbl_detections
+                  y: 40
+                  width: 337
+                  long_mode: CLIP
+                  text: "No detections"
+
+    # ================= Cameras: large image =================
+    - id: page_camera_large
+      bg_color: c_bg
+      scrollable: false
+      widgets:
+        - obj:
+            x: 136
+            y: 76
+            width: 1128
+            height: 640
+            bg_opa: TRANSP
+            border_width: 0
+            pad_all: 0
+            scrollable: false
+            on_click:
+              - lambda: 'id(camera_mode) = 1;'
+              - lvgl.page.show: page_cameras
+            widgets:
+              - image: { id: img_large, align: CENTER, src: pic_large, clickable: false }
+              - label:
+                  id: lbl_camera_large
+                  x: 24
+                  y: 20
+                  text_font: f_m
+                  text_color: 0xFFFFFF
+                  bg_color: 0x000000
+                  bg_opa: 70%
+                  pad_all: 8
+                  text: ""
+              - label: { align: BOTTOM_RIGHT, x: -24, y: -20, text_color: 0xFFFFFF, bg_color: 0x000000, bg_opa: 70%, pad_all: 6, text: "Tap to go back" }

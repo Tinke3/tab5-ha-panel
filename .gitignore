@@ -1,9 +1,9 @@
-# Salaisuudet
+# Secrets
 secrets.yaml
 *.secret
 .env
 
-# ESPHome-käännöstiedostot
+# ESPHome build output
 .esphome/
 **/.pioenvs/
 **/.piolibdeps/

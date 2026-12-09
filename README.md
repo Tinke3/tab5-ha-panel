@@ -1,104 +1,104 @@
-# M5Stack Tab5 – Home Assistantin seinänäyttö
+# M5Stack Tab5 – Home Assistant wall panel
 
-M5Stack Tab5 toimii tässä Home Assistantin ohjausnäyttönä eteisen seinällä. Laite on ohjelmoitu [ESPHomella](https://esphome.io) ja [LVGL:llä](https://esphome.io/components/lvgl/), eikä se tarvitse pilvipalveluja tai tablettisovellusta.
+An M5Stack Tab5 used as a Home Assistant control panel on the hallway wall. It runs [ESPHome](https://esphome.io) with [LVGL](https://esphome.io/components/lvgl/), so no cloud service or tablet app is needed.
 
-## Laitteisto
+## Hardware
 
 | | |
 |---|---|
-| Laite | M5Stack Tab5 (näyttöohjain ST7121) |
-| Näyttö | 5" IPS-kosketusnäyttö, 1280 × 720 (MIPI-DSI) |
-| Suoritin | ESP32-P4, 32 Mt PSRAM, 16 Mt flash |
-| Langaton | Wi-Fi 6 ESP32-C6-apupiirin kautta |
+| Device | M5Stack Tab5 (ST7121 display controller) |
+| Display | 5" IPS touchscreen, 1280 × 720 (MIPI-DSI) |
+| SoC | ESP32-P4, 32 MB PSRAM, 16 MB flash |
+| Wireless | Wi-Fi 6 through an ESP32-C6 co-processor |
 
-## Ominaisuudet
+## Features
 
-Vasemmassa reunassa on navigointipalkki, josta pääsee neljälle sivulle:
+A navigation bar on the left switches between four pages:
 
-- **Koti**: ulkolämpötila, "tuntuu kuin" -lämpötila, päivän ylin ja alin lämpötila, sade ja tuuli, iso kello sekä 24 tunnin ennuste kolmen tunnin välein. Jos sähköauton akku on vähissä eikä se ole latautumassa, näytölle tulee latausvaroitus.
-- **Sisäilma**: jokaisen huoneen lämpötila ja kosteus, ja osasta huoneista myös CO₂. CO₂-lukema vaihtuu oranssiksi yli 900 ppm:n ja punaiseksi yli 1200 ppm:n.
-- **Sähköauto**: pörssisähkön hinta, auton varaus ja toimintamatka. Lataustilaksi voi valita *Lataa heti*, *Aamuksi* tai *Hintaraja*, ja tilan asetukset (valmistumisaika, tavoitevaraus) säädetään +/- -napeilla.
-- **Kamerat**: viiden kameran stillkuvat ruudukossa sekä viimeisimmät henkilö- ja ajoneuvotunnistukset. Kuvaa napauttamalla se aukeaa isona.
+- **Home**: outdoor temperature and "feels like", today's high and low, rain and wind, a big clock, and a 24-hour forecast in 3-hour steps. If the EV battery is low and the car is not set to charge, a charging warning appears.
+- **Indoor air**: temperature and humidity for each room, plus CO₂ where available. CO₂ turns orange above 900 ppm and red above 1200 ppm.
+- **EV**: spot electricity price, battery level and range. Pick the charging mode (*Charge now*, *Overnight* or *Price limit*) and adjust its settings (ready time, target level) with +/- buttons.
+- **Cameras**: snapshots from five cameras in a grid, plus the latest person and vehicle detections. Tap a snapshot to open it full size.
 
-Lisäksi:
-- Näyttö sammuu 90 sekunnin käyttämättömyyden jälkeen. Se herää kosketuksesta, eteisen liiketunnistimesta tai Home Assistantin *Herätä näyttö* -napista.
-- Kun etupihan tai autokatoksen kamera tunnistaa henkilön, näyttö herää ja avaa kyseisen kameran kuvan isona.
+Also:
+- The screen turns off after 90 seconds of inactivity. Touch, the hallway motion sensor or the *Wake display* button in Home Assistant wake it up.
+- When the front yard or carport camera detects a person, the display wakes up and opens that camera full size.
 
-## Tiedostot
+## Files
 
 ```
 esphome/
-  tab5-eteinen.yaml          # Tab5:n koko ESPHome-konfiguraatio
-  secrets.yaml.example       # mallipohja salaisuuksille
+  tab5-hallway.yaml              # complete ESPHome configuration for the Tab5
+  secrets.yaml.example           # template for your secrets
 homeassistant/
-  saa_sensorit.yaml          # sääsensorit (tänään + 24 h ennuste, tuntuu kuin)
-  packages/ev_lataus.yaml    # sähköauton latauksen ohjaus (go-eCharger + Nord Pool)
+  weather_sensors.yaml           # weather sensors (today + 24 h forecast, feels like)
+  packages/ev_charging.yaml      # EV charging control (go-eCharger + Nord Pool)
 ```
 
-## Käyttöönotto
+## Setup
 
-### 1. Esivaatimukset
+### 1. Prerequisites
 
-- Home Assistant ja ESPHome Builder (lisäosa) tai ESPHome-komentorivi. Konfiguraatio vaatii tuoreen ESPHome-version, jossa on tuki ESP32-P4:lle, `mipi_dsi`-näytölle ja `esp32_hosted`-komponentille.
-- USB-C-kaapeli ensimmäistä asennusta varten.
+- Home Assistant with the ESPHome Builder add-on, or the ESPHome command line. You need a recent ESPHome release with support for the ESP32-P4, the `mipi_dsi` display and the `esp32_hosted` component.
+- A USB-C cable for the first install.
 
-### 2. Home Assistantin sensorit
+### 2. Home Assistant sensors
 
-1. **Sää**: lisää `homeassistant/saa_sensorit.yaml`-tiedoston sisältö `configuration.yaml`-tiedostoon (tai omaan template-tiedostoosi). Tiedosto olettaa, että käytössä on `weather.forecast_home` (esim. Met.no) ja ulkolämpötila-anturi `sensor.ruuvi_ulko_temperature`.
-2. **Sähköauto** (valinnainen): kopioi `homeassistant/packages/ev_lataus.yaml` kansioon `config/packages/` ja lisää `configuration.yaml`-tiedostoon:
+1. **Weather**: add the contents of `homeassistant/weather_sensors.yaml` to `configuration.yaml` (or your own template file). It expects `weather.forecast_home` (e.g. Met.no) and an outdoor temperature sensor `sensor.ruuvi_outdoor_temperature`.
+2. **EV** (optional): copy `homeassistant/packages/ev_charging.yaml` to `config/packages/` and add this to `configuration.yaml`:
    ```yaml
    homeassistant:
      packages: !include_dir_named packages
    ```
-   Tarkista tiedoston alussa luetellut entiteetit ja aseta apumuuttujille (input_number ym.) arvot kerran.
-3. Käynnistä Home Assistant uudelleen.
+   Check the entities listed at the top of the file and set the helper values (input_number etc.) once.
+3. Restart Home Assistant.
 
-### 3. Salaisuudet
+### 3. Secrets
 
-Kopioi `esphome/secrets.yaml.example` ESPHome-kansioon nimellä `secrets.yaml` ja täytä siihen omat arvosi:
+Copy `esphome/secrets.yaml.example` to your ESPHome folder as `secrets.yaml` and fill in:
 
-- Wi-Fi-tunnukset ja varayhteyden salasana
-- API-salausavain ja OTA-salasana (ESPHome Builder generoi ne uudelle laitteelle)
-- `ha_url`: Home Assistantin osoite, esim. `http://homeassistant.local:8123`
-- `ha_token`: pitkäikäinen käyttöoikeustunnus kamerakuvia varten (HA → Profiili → Suojaus)
+- Wi-Fi credentials and a fallback hotspot password
+- API encryption key and OTA password (ESPHome Builder generates these for a new device)
+- `ha_url`: your Home Assistant address, e.g. `http://homeassistant.local:8123`
+- `ha_token`: a long-lived access token for camera snapshots (HA → Profile → Security)
 
-> **Tietoturva:** tunnus tallentuu laitteen flash-muistiin, ja sillä on samat oikeudet kuin käyttäjällä, jolle se on luotu. Tunnukselle kannattaa luoda oma rajatuilla oikeuksilla toimiva käyttäjä. `secrets.yaml` on lisätty `.gitignore`-tiedostoon.
+> **Security:** the token is stored in the device's flash and has the same permissions as the user it was created for. Consider creating a dedicated user with limited permissions for it. `secrets.yaml` is listed in `.gitignore`.
 
-### 4. Entiteetit omiksesi
+### 4. Adapt the entities
 
-Muuta `esphome/tab5-eteinen.yaml`-tiedoston entiteettitunnukset vastaamaan omaa Home Assistantiasi:
+Change the entity IDs in `esphome/tab5-hallway.yaml` to match your Home Assistant:
 
-| Mitä | Esimerkkitunnus tiedostossa |
+| What | Example ID in the file |
 |---|---|
-| go-eCharger-etuliite | `substitutions: laturi: go_echarger_000000` |
-| Auton integraation etuliite | `substitutions: auto: oma_auto` |
-| Ulkolämpötila | `sensor.ruuvi_ulko_temperature` |
-| Huoneiden anturit | `sensor.ruuvi_<huone>_temperature / _humidity / _carbon_dioxide` |
-| Liiketunnistin | `binary_sensor.liiketunnistin_eteinen_occupancy` |
-| Kamerat | `camera.cam_<nimi>_high`, `binary_sensor.cam_<nimi>_person_detected` |
-| Talon teho (W) | `sensor.p1_meter_power` |
-| Pörssisähkö | `sensor.nordpool_kwh_fi_eur_3_095_0255` |
+| go-eCharger prefix | `substitutions: charger: go_echarger_000000` |
+| Car integration prefix | `substitutions: car: my_car` |
+| Outdoor temperature | `sensor.ruuvi_outdoor_temperature` |
+| Room sensors | `sensor.ruuvi_<room>_temperature / _humidity / _carbon_dioxide` |
+| Motion sensor | `binary_sensor.motion_hallway_occupancy` |
+| Cameras | `camera.cam_<name>_high`, `binary_sensor.cam_<name>_person_detected` |
+| House power (W) | `sensor.p1_meter_power` |
+| Spot price | `sensor.nordpool_kwh_fi_eur_3_095_0255` |
 
-Huoneiden ja kameroiden nimet ja määrät voi muuttaa vapaasti. Sisäilma- ja kamerasivujen asettelu on tehty kymmenelle huoneelle ja viidelle kameralle.
+Room and camera names and counts are easy to change. The Indoor air and Cameras page layouts are built for ten rooms and five cameras.
 
-### 5. Asennus laitteeseen
+### 5. Flash the device
 
-1. Lisää ESPHome Builderiin uusi laite ja korvaa sen YAML tiedostolla `tab5-eteinen.yaml`.
-2. Ensimmäinen asennus tehdään USB-kaapelilla (*Install → Plug into this computer*). Sen jälkeen päivitykset menevät langattomasti.
-3. Ensimmäinen käännös voi kestää kauan, koska fontit ja ESP-IDF ladataan.
+1. Create a new device in ESPHome Builder and replace its YAML with `tab5-hallway.yaml`.
+2. Do the first install over USB (*Install → Plug into this computer*). After that, updates are installed over the air.
+3. The first build can take a while, because the fonts and ESP-IDF are downloaded.
 
-### 6. Home Assistantissa
+### 6. In Home Assistant
 
-1. Laite löytyy automaattisesti kohdasta *Asetukset → Laitteet ja palvelut → ESPHome*.
-2. Laitteen asetuksista on sallittava **"Allow the device to perform Home Assistant actions"**, koska sähköautosivun napit muuttavat HA:n apumuuttujia.
+1. The device shows up automatically under *Settings → Devices & services → ESPHome*.
+2. In the device options, enable **"Allow the device to perform Home Assistant actions"**: the EV page buttons change Home Assistant helpers.
 
-## Vinkkejä ja tunnettuja asioita
+## Tips and known issues
 
-- **Kosketus**: ST7121-versiossa kosketus luetaan kyselemällä (50 ms) kiinteällä kalibroinnilla, koska keskeytyslinja ei toiminut.
-- **Asento**: `rotation: 90` on vaaka-asento USB-C oikealla. Jos laite on toisin päin, vaihda arvoksi `270`.
-- **Suorittimen nopeus**: 360 MHz toimii vakaasti, 400 MHz on ESPHomessa vielä kokeellinen.
-- **Kamerakuvat**: Home Assistant pienentää kuvat valmiiksi `camera_proxy`-rajapinnan `width`/`height`-parametreilla, ja Tab5 hakee vain yhden kuvan kerrallaan, jotta muisti riittää.
+- **Touch**: on the ST7121 version, touch is read by polling (50 ms) with a fixed calibration, because the interrupt line did not work.
+- **Orientation**: `rotation: 90` is landscape with USB-C on the right. If your device is the other way round, use `270`.
+- **CPU speed**: 360 MHz is stable; 400 MHz is still experimental in ESPHome.
+- **Camera snapshots**: Home Assistant scales the images with the `camera_proxy` API's `width`/`height` parameters, and the Tab5 fetches only one image at a time to save memory.
 
-## Lisenssi
+## License
 
 MIT

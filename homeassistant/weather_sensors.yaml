@@ -1,0 +1,204 @@
+# =====================================================================
+#  Home Assistant: weather sensors for the Tab5 display
+#
+#  Add to configuration.yaml (or your own templates file).
+#  If you already have a "template:" key, add the list items below
+#  under it instead of repeating the "template:" line.
+#  Restart HA or reload "Template entities".
+#
+#  Requires: weather.forecast_home (e.g. Met.no) and an outdoor temperature
+#  sensor sensor.ruuvi_outdoor_temperature (change to your own).
+# =====================================================================
+template:
+  - trigger:
+      - trigger: time_pattern
+        minutes: "/30"
+      - trigger: homeassistant
+        event: start
+      - trigger: event
+        event_type: event_template_reloaded
+    action:
+      - action: weather.get_forecasts
+        data:
+          type: daily
+        target:
+          entity_id: weather.forecast_home
+        response_variable: daily
+    sensor:
+      - name: "Weather today high"
+        unique_id: weather_today_high
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state: "{{ daily['weather.forecast_home'].forecast[0].temperature }}"
+
+      - name: "Weather today low"
+        unique_id: weather_today_low
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state: "{{ daily['weather.forecast_home'].forecast[0].templow }}"
+
+      - name: "Weather today precipitation"
+        unique_id: weather_today_precipitation
+        unit_of_measurement: "mm"
+        state: "{{ daily['weather.forecast_home'].forecast[0].precipitation | default(0) }}"
+
+      - name: "Weather today wind"
+        unique_id: weather_today_wind
+        unit_of_measurement: "m/s"
+        state: >
+          {% set w = daily['weather.forecast_home'].forecast[0].wind_speed | float(0) %}
+          {% set u = state_attr('weather.forecast_home', 'wind_speed_unit') %}
+          {{ (w / 3.6) | round(1) if u == 'km/h' else w }}
+
+      - name: "Weather today condition"
+        unique_id: weather_today_condition
+        state: "{{ daily['weather.forecast_home'].forecast[0].condition }}"
+
+  # --- 24 h forecast every three hours: +3 ... +24 h ---
+  #     Each also has a "feels_like" attribute (wind chill).
+  - trigger:
+      - trigger: time_pattern
+        minutes: "/30"
+      - trigger: homeassistant
+        event: start
+      - trigger: event
+        event_type: event_template_reloaded
+    action:
+      - action: weather.get_forecasts
+        data:
+          type: hourly
+        target:
+          entity_id: weather.forecast_home
+        response_variable: hourly
+      - variables:
+          picks: >
+            {%- set f = hourly['weather.forecast_home'].forecast -%}
+            {%- set ns = namespace(out=[]) -%}
+            {%- for k in [3, 6, 9, 12, 15, 18, 21, 24] -%}
+              {%- set limit = utcnow() + timedelta(hours=k, minutes=-30) -%}
+              {%- set hit = namespace(e=none) -%}
+              {%- for x in f -%}
+                {%- if hit.e is none and as_datetime(x.datetime) >= limit -%}
+                  {%- set hit.e = x -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- set ns.out = ns.out + [hit.e] -%}
+            {%- endfor -%}
+            {{- ns.out -}}
+      - variables:
+          feels: >
+            {%- set u = state_attr('weather.forecast_home', 'wind_speed_unit') -%}
+            {%- set ns = namespace(out=[]) -%}
+            {%- for p in picks -%}
+              {%- if p and p.temperature is number -%}
+                {%- set t = p.temperature -%}
+                {%- set w = p.wind_speed | default(0) | float(0) -%}
+                {%- set v = w * 3.6 if u == 'm/s' else w -%}
+                {%- set f = (13.12 + 0.6215 * t - 11.37 * v ** 0.16 + 0.3965 * t * v ** 0.16) if (t <= 10 and v > 4.8) else t -%}
+                {%- set ns.out = ns.out + [f | round(1)] -%}
+              {%- else -%}
+                {%- set ns.out = ns.out + [none] -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {{- ns.out -}}
+    sensor:
+      - name: "Weather forecast 3h"
+        unique_id: weather_forecast_3h
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state: "{{ picks[0].temperature if picks[0] else none }}"
+        attributes:
+          time: "{{ as_local(as_datetime(picks[0].datetime)).strftime('%H:%M') if picks[0] else '--:--' }}"
+          condition: "{{ picks[0].condition if picks[0] else 'unknown' }}"
+          precipitation: "{{ picks[0].precipitation | default(0) if picks[0] else 0 }}"
+          feels_like: "{{ feels[0] }}"
+      - name: "Weather forecast 6h"
+        unique_id: weather_forecast_6h
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state: "{{ picks[1].temperature if picks[1] else none }}"
+        attributes:
+          time: "{{ as_local(as_datetime(picks[1].datetime)).strftime('%H:%M') if picks[1] else '--:--' }}"
+          condition: "{{ picks[1].condition if picks[1] else 'unknown' }}"
+          precipitation: "{{ picks[1].precipitation | default(0) if picks[1] else 0 }}"
+          feels_like: "{{ feels[1] }}"
+      - name: "Weather forecast 9h"
+        unique_id: weather_forecast_9h
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state: "{{ picks[2].temperature if picks[2] else none }}"
+        attributes:
+          time: "{{ as_local(as_datetime(picks[2].datetime)).strftime('%H:%M') if picks[2] else '--:--' }}"
+          condition: "{{ picks[2].condition if picks[2] else 'unknown' }}"
+          precipitation: "{{ picks[2].precipitation | default(0) if picks[2] else 0 }}"
+          feels_like: "{{ feels[2] }}"
+      - name: "Weather forecast 12h"
+        unique_id: weather_forecast_12h
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state: "{{ picks[3].temperature if picks[3] else none }}"
+        attributes:
+          time: "{{ as_local(as_datetime(picks[3].datetime)).strftime('%H:%M') if picks[3] else '--:--' }}"
+          condition: "{{ picks[3].condition if picks[3] else 'unknown' }}"
+          precipitation: "{{ picks[3].precipitation | default(0) if picks[3] else 0 }}"
+          feels_like: "{{ feels[3] }}"
+      - name: "Weather forecast 15h"
+        unique_id: weather_forecast_15h
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state: "{{ picks[4].temperature if picks[4] else none }}"
+        attributes:
+          time: "{{ as_local(as_datetime(picks[4].datetime)).strftime('%H:%M') if picks[4] else '--:--' }}"
+          condition: "{{ picks[4].condition if picks[4] else 'unknown' }}"
+          precipitation: "{{ picks[4].precipitation | default(0) if picks[4] else 0 }}"
+          feels_like: "{{ feels[4] }}"
+      - name: "Weather forecast 18h"
+        unique_id: weather_forecast_18h
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state: "{{ picks[5].temperature if picks[5] else none }}"
+        attributes:
+          time: "{{ as_local(as_datetime(picks[5].datetime)).strftime('%H:%M') if picks[5] else '--:--' }}"
+          condition: "{{ picks[5].condition if picks[5] else 'unknown' }}"
+          precipitation: "{{ picks[5].precipitation | default(0) if picks[5] else 0 }}"
+          feels_like: "{{ feels[5] }}"
+      - name: "Weather forecast 21h"
+        unique_id: weather_forecast_21h
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state: "{{ picks[6].temperature if picks[6] else none }}"
+        attributes:
+          time: "{{ as_local(as_datetime(picks[6].datetime)).strftime('%H:%M') if picks[6] else '--:--' }}"
+          condition: "{{ picks[6].condition if picks[6] else 'unknown' }}"
+          precipitation: "{{ picks[6].precipitation | default(0) if picks[6] else 0 }}"
+          feels_like: "{{ feels[6] }}"
+      - name: "Weather forecast 24h"
+        unique_id: weather_forecast_24h
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state: "{{ picks[7].temperature if picks[7] else none }}"
+        attributes:
+          time: "{{ as_local(as_datetime(picks[7].datetime)).strftime('%H:%M') if picks[7] else '--:--' }}"
+          condition: "{{ picks[7].condition if picks[7] else 'unknown' }}"
+          precipitation: "{{ picks[7].precipitation | default(0) if picks[7] else 0 }}"
+          feels_like: "{{ feels[7] }}"
+
+  # --- Feels like now: outdoor sensor + weather service wind ---
+  - sensor:
+      - name: "Outdoor feels like"
+        unique_id: outdoor_feels_like
+        unit_of_measurement: "°C"
+        device_class: temperature
+        availability: "{{ states('sensor.ruuvi_outdoor_temperature') | is_number }}"
+        state: >
+          {%- set t = states('sensor.ruuvi_outdoor_temperature') | float(none) -%}
+          {%- set w = state_attr('weather.forecast_home', 'wind_speed') | float(0) -%}
+          {%- set u = state_attr('weather.forecast_home', 'wind_speed_unit') -%}
+          {%- set v = w * 3.6 if u == 'm/s' else w -%}
+          {%- if t is none -%}
+            none
+          {%- elif t <= 10 and v > 4.8 -%}
+            {{ (13.12 + 0.6215 * t - 11.37 * v ** 0.16 + 0.3965 * t * v ** 0.16) | round(1) }}
+          {%- else -%}
+            {{ t | round(1) }}
+          {%- endif -%}

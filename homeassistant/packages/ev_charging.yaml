@@ -1,0 +1,536 @@
+# =====================================================================
+#  EV charging control – go-eCharger + Nord Pool
+#
+#  Three modes (input_select.ev_charge_mode):
+#    1. Forced     – "Charge now": charge to full right away, regardless of
+#                    price (the car's own charge limit stops it).
+#    2. Overnight  – charge to the target level (default 80 %) using the
+#                    cheapest slots before the chosen ready time.
+#    3. Default    – "Price limit": charge whenever the spot price is at most
+#                    X c/kWh, until the target level (80 %) is reached. A new
+#                    session starts only after the level has dropped 5 points
+#                    below the target, so the car is not topped up in small bits.
+#  The target level (input_number.ev_target_pct) is shared by the Overnight
+#  and Default modes. The battery level comes from the car integration (e.g.
+#  MySkoda); if it is missing, Overnight falls back to a kWh amount and
+#  Default charges on price alone.
+#
+#  Switching damping: in Price limit mode an ongoing session continues up to
+#  limit + margin, gaps of up to 20 min in the Overnight plan are filled, and
+#  automatic on/off changes are at least 10 min apart.
+#
+#  Charging warning (binary_sensor.ev_charge_warning): only when the car is at
+#  home (binary_sensor.ev_at_home) and the level is below the warning level
+#  (input_number.ev_warning_pct), and additionally either
+#    - the car is not plugged in, or
+#    - the selected mode would not charge at all during the known spot prices
+#      (never in Charge now mode).
+#
+#  Main fuse protection (all modes): charging only starts if the rest of the
+#  house load, as measured by the P1 meter, is below the load limit (e.g. 4 kW).
+#
+#  Forced and Overnight return to Default when the car is unplugged.
+#  Overnight also returns to Default after the ready time.
+#
+#  ENTITIES – replace with your own using search and replace:
+#    go_echarger_000000          → your go-eCharger prefix
+#    sensor.my_car_battery_...   → battery level sensor from your car integration
+#    sensor.p1_meter_power       → total house power (W), e.g. a P1 meter
+#    device_tracker.CHANGE_...   → car location (in the EV at home sensor below)
+#
+#  Installation: copy this file to config/packages/ and make sure
+#  configuration.yaml contains:
+#     homeassistant:
+#       packages: !include_dir_named packages
+#  Restart HA and set the helper values once (defaults below).
+#
+#  NOTES:
+#  - The Nord Pool sensor price includes VAT (3_095_0255 = 25.5 % VAT) but
+#    not transfer fees. The price limit is compared to the VAT-inclusive price.
+#  - Works with both 15 min and 60 min price slots.
+#  - go-e Force State options are used by position [Neutral, Off, On]
+#    (go-e API: frc 0/1/2), so the option language does not matter.
+#    Logic Mode is set to the first option (Default/Basic) so that go-e's own
+#    Eco logic does not interfere with HA's decisions.
+# =====================================================================
+
+input_select:
+  ev_charge_mode:
+    name: EV charge mode
+    icon: mdi:ev-station
+    options:
+      - Forced
+      - Overnight
+      - Default
+
+input_number:
+  ev_price_limit:
+    name: EV price limit
+    icon: mdi:cash-lock
+    min: 0
+    max: 40
+    step: 0.5
+    unit_of_measurement: "c/kWh"
+    mode: box                 # set e.g. 5
+  ev_target_pct:
+    name: EV target level
+    icon: mdi:battery-arrow-up
+    min: 20
+    max: 100
+    step: 5
+    unit_of_measurement: "%"
+    mode: box                 # set e.g. 80
+  ev_battery_capacity:
+    name: EV usable battery capacity
+    icon: mdi:car-battery
+    min: 20
+    max: 120
+    step: 1
+    unit_of_measurement: "kWh"
+    mode: box                 # usable capacity, e.g. 82 kWh gross ≈ 77 usable → set 77
+  ev_needed_kwh:
+    name: EV energy needed (fallback)
+    icon: mdi:battery-charging-high
+    min: 5
+    max: 80
+    step: 5
+    unit_of_measurement: "kWh"
+    mode: box                 # fallback for Overnight without battery level, e.g. 30
+  ev_charge_power:
+    name: EV charge power
+    icon: mdi:flash
+    min: 1.4
+    max: 22
+    step: 0.1
+    unit_of_measurement: "kW"
+    mode: box                 # 3-phase 16 A ≈ 10.5 kW in practice
+  ev_warning_pct:
+    name: EV warning level
+    icon: mdi:battery-alert-variant-outline
+    min: 5
+    max: 80
+    step: 5
+    unit_of_measurement: "%"
+    mode: box                 # set e.g. 30 – warning for the Tab5, see binary_sensor.ev_charge_warning
+  ev_load_limit:
+    name: EV house load limit
+    icon: mdi:home-lightning-bolt
+    min: 1
+    max: 15
+    step: 0.5
+    unit_of_measurement: "kW"
+    mode: box                 # set 4 – rest of the house load before charging may start
+  ev_hysteresis:
+    name: EV price limit margin
+    icon: mdi:arrow-expand-vertical
+    min: 0
+    max: 5
+    step: 0.5
+    unit_of_measurement: "c/kWh"
+    mode: box                 # set e.g. 1 – an ongoing session continues up to limit + margin
+  ev_session_start_wh:
+    name: EV session start reading
+    icon: mdi:counter
+    min: 0
+    max: 1000000
+    step: 1
+    unit_of_measurement: "Wh"
+    mode: box                 # managed by an automation, no need to touch
+
+input_datetime:
+  ev_ready_time:
+    name: EV ready time
+    icon: mdi:clock-end
+    has_date: false
+    has_time: true            # set e.g. 07:00
+
+# ---------------------------------------------------------------------
+#  Decision sensor: state = "charge" / "wait", plan in the attributes
+# ---------------------------------------------------------------------
+template:
+  # Is the car at home: plugged in OR the car integration reports location = home.
+  # >>> CHANGE the device_tracker below to your car's location <<<
+  - binary_sensor:
+      - name: EV at home
+        unique_id: ev_at_home
+        icon: mdi:home-lightning-bolt-outline
+        device_class: presence
+        state: >-
+          {% set tracker = 'device_tracker.CHANGE_TO_CAR_LOCATION' %}
+          {% set plugged_in = states('sensor.go_echarger_000000_car_state') not in ['Idle', 'unknown', 'unavailable'] %}
+          {{ plugged_in or is_state(tracker, 'home') }}
+
+  - triggers:
+      - trigger: time_pattern
+        minutes: "/1"
+      - trigger: homeassistant
+        event: start
+      - trigger: state
+        entity_id:
+          - input_select.ev_charge_mode
+          - input_number.ev_price_limit
+          - input_number.ev_hysteresis
+          - input_number.ev_warning_pct
+          - input_number.ev_needed_kwh
+          - input_number.ev_target_pct
+          - input_number.ev_battery_capacity
+          - input_number.ev_charge_power
+          - input_number.ev_session_start_wh
+          - input_datetime.ev_ready_time
+          - sensor.nordpool_kwh_fi_eur_3_095_0255
+          - sensor.my_car_battery_state_of_charge
+          - binary_sensor.ev_at_home
+          - sensor.go_echarger_000000_car_state
+    actions:
+      - variables:
+          np: sensor.nordpool_kwh_fi_eur_3_095_0255
+          mode: "{{ states('input_select.ev_charge_mode') }}"
+          price_now_c: >-
+            {% set p = states('sensor.nordpool_kwh_fi_eur_3_095_0255') | float(none) %}
+            {{ (p * 100) | round(2) if p is not none else none }}
+          limit_c: "{{ states('input_number.ev_price_limit') | float(0) }}"
+          soc: "{{ states('sensor.my_car_battery_state_of_charge') | float(none) }}"
+          target: "{{ states('input_number.ev_target_pct') | float(80) }}"
+          margin_c: "{{ states('input_number.ev_hysteresis') | float(1) }}"
+          was_charging: "{{ is_state('sensor.ev_charge_control', 'charge') }}"
+      # Overnight plan: cheapest slots between now and the ready time
+      - variables:
+          plan: >-
+            {% set t = states('input_datetime.ev_ready_time') %}
+            {% set d = today_at(t if t not in ['unknown', 'unavailable', ''] else '07:00') %}
+            {% set dl = d if d > now() else d + timedelta(days=1) %}
+            {% set power = states('input_number.ev_charge_power') | float(10.5) %}
+            {% set needed = states('input_number.ev_needed_kwh') | float(0) %}
+            {% set now_wh = states('sensor.go_echarger_000000_energy_charged') | float(0) %}
+            {% set start_wh = states('input_number.ev_session_start_wh') | float(0) %}
+            {% set received = ((now_wh - start_wh) if now_wh >= start_wh else now_wh) / 1000 %}
+            {# Primarily from the battery level: (target - level) x capacity / efficiency 0.9.
+               Without a battery level, use the kWh amount and go-e's session counter. #}
+            {% if soc is not none %}
+              {% set capacity = states('input_number.ev_battery_capacity') | float(77) %}
+              {% set remaining = [(target - soc) / 100 * capacity / 0.9, 0] | max %}
+            {% else %}
+              {% set remaining = [needed - received, 0] | max %}
+            {% endif %}
+            {% set ns = namespace(all=[], picked=[], e=0, eur=0, now=false, ranges=[], txt='') %}
+            {% set prices = (state_attr(np, 'raw_today') or []) + (state_attr(np, 'raw_tomorrow') or []) %}
+            {% for s in prices %}
+              {% set st = as_datetime(s.start | string) %}
+              {% set en = as_datetime(s.end | string) %}
+              {% if st is not none and en is not none and s.value is number and en > now() and st < dl %}
+                {% set begin = [st, now()] | max %}
+                {% set finish = [en, dl] | min %}
+                {% set ns.all = ns.all + [{'st': st, 'en': en, 'h': (finish - begin).total_seconds() / 3600, 'p': s.value}] %}
+              {% endif %}
+            {% endfor %}
+            {% for x in ns.all | sort(attribute='p') %}
+              {% if ns.e < remaining - 0.01 %}
+                {% set ns.picked = ns.picked + [x] %}
+                {% set ns.e = ns.e + x.h * power %}
+                {% set ns.eur = ns.eur + x.h * power * x.p %}
+                {% if x.st <= now() < x.en %}{% set ns.now = true %}{% endif %}
+              {% endif %}
+            {% endfor %}
+            {# Tomorrow's prices are published around 14:00 CET/EET. If the ready time is
+               tomorrow and the prices are not out yet, don't start on today's expensive hours. #}
+            {% set tomorrow_ok = (state_attr(np, 'raw_tomorrow') or []) | select('mapping') | selectattr('value', 'number') | list | count > 0 %}
+            {% set waiting = dl.date() > now().date() and not tomorrow_ok and now().hour < 15 %}
+            {% if waiting %}{% set ns.now = false %}{% endif %}
+            {# Merge consecutive slots. Gaps of up to 20 min are filled so charging
+               does not stop briefly: the gap's price is added to the cost estimate. #}
+            {% for x in ns.picked | sort(attribute='st') %}
+              {% if ns.ranges and (x.st - ns.ranges[-1][1]).total_seconds() <= 1200 %}
+                {% for g in ns.all if g.st >= ns.ranges[-1][1] and g.en <= x.st %}
+                  {% set ns.eur = ns.eur + g.h * power * g.p %}
+                {% endfor %}
+                {% set ns.ranges = ns.ranges[:-1] + [[ns.ranges[-1][0], x.en]] %}
+              {% else %}
+                {% set ns.ranges = ns.ranges + [[x.st, x.en]] %}
+              {% endif %}
+            {% endfor %}
+            {% set ns.now = false %}
+            {% for a in ns.ranges if a[0] <= now() < a[1] and not waiting %}{% set ns.now = true %}{% endfor %}
+            {% for a in ns.ranges %}
+              {% set ns.txt = ns.txt ~ (', ' if not loop.first else '') ~ a[0].strftime('%H:%M') ~ '–' ~ a[1].strftime('%H:%M') %}
+            {% endfor %}
+            {{ {
+              'charge_now': ns.now,
+              'waiting_prices': waiting,
+              'remaining_kwh': remaining | round(1),
+              'received_kwh': received | round(1),
+              'slots': ns.txt,
+              'next': (ns.ranges | first)[0].strftime('%H:%M') if ns.ranges else '',
+              'estimate_eur': ns.eur | round(2),
+              'sufficient': ns.e >= remaining - 0.01,
+              'ready': dl.strftime('%H:%M')
+            } }}
+      # Price limit forecast: slots below the limit before the ready time, and
+      # the estimated battery level by the ready time. Charging stops at the
+      # target level, so only as many slots as needed are taken.
+      - variables:
+          default_forecast: >-
+            {% set t = states('input_datetime.ev_ready_time') %}
+            {% set d = today_at(t if t not in ['unknown', 'unavailable', ''] else '07:00') %}
+            {% set dl = d if d > now() else d + timedelta(days=1) %}
+            {% set power = states('input_number.ev_charge_power') | float(10.5) %}
+            {% set capacity = states('input_number.ev_battery_capacity') | float(77) %}
+            {% set will_start = soc is none or was_charging or soc <= target - 5 %}
+            {% set need = ([(target - soc) / 100 * capacity / 0.9, 0] | max) if soc is not none else 1000 %}
+            {% set ns = namespace(ranges=[], e=0, txt='') %}
+            {% if will_start %}
+              {% for s in (state_attr(np, 'raw_today') or []) + (state_attr(np, 'raw_tomorrow') or []) %}
+                {% set st = as_datetime(s.start | string) %}
+                {% set en = as_datetime(s.end | string) %}
+                {% if s.value is number and en > now() and st < dl and s.value * 100 <= limit_c and ns.e < need - 0.01 %}
+                  {% set begin = [st, now()] | max %}
+                  {% set finish = [en, dl] | min %}
+                  {% set ns.e = ns.e + (finish - begin).total_seconds() / 3600 * power %}
+                  {% if ns.ranges and ns.ranges[-1][1] == begin %}
+                    {% set ns.ranges = ns.ranges[:-1] + [[ns.ranges[-1][0], finish]] %}
+                  {% else %}
+                    {% set ns.ranges = ns.ranges + [[begin, finish]] %}
+                  {% endif %}
+                {% endif %}
+              {% endfor %}
+            {% endif %}
+            {% for a in ns.ranges %}
+              {% set ns.txt = ns.txt ~ (', ' if not loop.first else '') ~ a[0].strftime('%H:%M') ~ '–' ~ a[1].strftime('%H:%M') %}
+            {% endfor %}
+            {% set estimate = ([soc + ([ns.e, need] | min) * 0.9 / capacity * 100, target] | min) if soc is not none else none %}
+            {{ {
+              'slots': ns.txt,
+              'estimate_pct': (estimate | round(0)) if estimate is not none else none,
+              'time': dl.strftime('%H:%M')
+            } }}
+      # Warning: level below the warning level, but the selected mode would not
+      # charge at all during the known spot prices.
+      - variables:
+          cheapest_c: >-
+            {% set ns = namespace(m=none) %}
+            {% for s in (state_attr(np, 'raw_today') or []) + (state_attr(np, 'raw_tomorrow') or []) %}
+              {% if s.value is number and as_datetime(s.end | string) > now() %}
+                {% set v = s.value * 100 %}
+                {% if ns.m is none or v < ns.m %}{% set ns.m = v %}{% endif %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.m | round(2) if ns.m is not none else none }}
+          prices_until: >-
+            {% set k = (state_attr(np, 'raw_tomorrow') or []) | selectattr('value', 'number') | list %}
+            {% set k = k if k else (state_attr(np, 'raw_today') or []) | selectattr('value', 'number') | list %}
+            {{ as_datetime((k | last).end | string).strftime('%d.%m. %H:%M') if k else '' }}
+          warning_pct: "{{ states('input_number.ev_warning_pct') | float(30) }}"
+          at_home: "{{ is_state('binary_sensor.ev_at_home', 'on') }}"
+          plugged_in: "{{ states('sensor.go_echarger_000000_car_state') not in ['Idle', 'unknown', 'unavailable'] }}"
+      - variables:
+          warning_reason: >-
+            {% if soc is none or soc >= warning_pct or not at_home %}
+            {% elif not plugged_in %}Battery {{ soc | int }} % – car is not plugged in
+            {% elif mode == 'Forced' %}
+            {% elif mode == 'Overnight' %}
+              {% if not plan.waiting_prices and plan.remaining_kwh > 0 and plan.slots == '' %}No charging slots before {{ plan.ready }} in Overnight mode{% endif %}
+            {% elif cheapest_c is not none and cheapest_c > limit_c %}Cheapest known price {{ cheapest_c | round(1) }} c is above the {{ limit_c }} c limit (until {{ prices_until }})
+            {% elif soc > target - 5 and not was_charging %}Level is close to target, charging will not start
+            {% endif %}
+      - variables:
+          wanted_base: >-
+            {% if mode == 'Forced' %}charge
+            {% elif mode == 'Overnight' %}{{ 'charge' if plan.charge_now else 'wait' }}
+            {% elif soc is not none and (soc >= target or (not was_charging and soc > target - 5)) %}wait
+            {% elif price_now_c is not none and (price_now_c <= limit_c or (was_charging and price_now_c <= limit_c + margin_c)) %}charge
+            {% else %}wait{% endif %}
+          status_base: >-
+            {% set h = price_now_c | round(1) if price_now_c is not none else '?' %}
+            {% if mode == 'Forced' %}Charging to full{{ (' – ' ~ soc | int ~ ' %') if soc is not none else '' }}
+            {% elif mode == 'Overnight' %}
+              {% if plan.remaining_kwh <= 0 %}Target {{ (target | int ~ ' %') if soc is not none else (states('input_number.ev_needed_kwh') | int ~ ' kWh') }} reached
+              {% elif plan.waiting_prices %}Waiting for tomorrow's prices (around 14:00)
+              {% elif plan.charge_now and soc is not none %}Charging now – {{ soc | int }} % → {{ target | int }} %
+              {% elif plan.charge_now %}Charging now – {{ plan.remaining_kwh }} kWh to go
+              {% elif plan.next %}Charging starts at {{ plan.next }}
+              {% else %}No price data yet{% endif %}
+            {% elif soc is not none and soc >= target %}Level {{ soc | int }} % – target {{ target | int }} % reached
+            {% elif soc is not none and not was_charging and soc > target - 5 %}Level {{ soc | int }} % – good enough (target {{ target | int }} %)
+            {% elif price_now_c is none %}No price data
+            {% elif price_now_c <= limit_c %}Charging – price {{ h }} c, limit {{ limit_c }} c
+            {% elif was_charging and price_now_c <= limit_c + margin_c %}Charging – price {{ h }} c, margin up to {{ limit_c + margin_c }} c
+            {% else %}Waiting – price {{ h }} c above the {{ limit_c }} c limit{% endif %}
+      # Main fuse protection: don't start charging if the rest of the house load
+      # (P1 meter minus the charger's own power) is at or above the load limit.
+      # An ongoing session is not interrupted. If the P1 meter does not respond,
+      # charging does not start (fail safe).
+      - variables:
+          p1_w: "{{ states('sensor.p1_meter_power') | float(none) }}"
+          ev_w: "{{ states('sensor.go_echarger_000000_power_total') | float(0) }}"
+          load_limit: "{{ states('input_number.ev_load_limit') | float(4) }}"
+          charging_now: "{{ is_state('sensor.go_echarger_000000_car_state', 'Charging') }}"
+      - variables:
+          other_kw: "{{ ((p1_w - ev_w) / 1000) | round(2) if p1_w is not none else none }}"
+      - variables:
+          load_block: >-
+            {{ (wanted_base | trim) == 'charge' and not charging_now
+               and (other_kw is none or other_kw >= load_limit) }}
+      - variables:
+          wanted_new: "{{ 'wait' if load_block else (wanted_base | trim) }}"
+          status_new: >-
+            {% if load_block and other_kw is none %}Waiting – P1 meter not responding
+            {% elif load_block %}Waiting – house load {{ other_kw | round(1) }} kW, limit {{ load_limit }} kW
+            {% else %}{{ status_base | trim }}{% endif %}
+      # Switching damping: an automatic on/off change happens at the earliest
+      # 10 min after the previous one. Your own choices (input_*) apply at once.
+      - variables:
+          previous: "{{ states('sensor.ev_charge_control') }}"
+          changed_at: >-
+            {% set e = states.sensor.ev_charge_control %}
+            {{ e.last_changed.isoformat() if e is not none else none }}
+          by_user: >-
+            {{ trigger is defined and trigger.platform == 'state'
+               and (trigger.entity_id | default('')).startswith('input_') }}
+      - variables:
+          hold: >-
+            {{ previous in ['charge', 'wait'] and wanted_new != previous and not by_user
+               and changed_at is not none
+               and (now() - as_datetime(changed_at)).total_seconds() < 600 }}
+      - variables:
+          wanted: "{{ previous if hold else wanted_new }}"
+          status: >-
+            {% if hold %}{{ 'Charging' if previous == 'charge' else 'Waiting' }} – damping switching, change at {{ ((as_datetime(changed_at) + timedelta(minutes=10)) | as_local).strftime('%H:%M') }}
+            {% else %}{{ status_new | trim }}{% endif %}
+    binary_sensor:
+      - name: EV charge warning
+        unique_id: ev_charge_warning
+        icon: mdi:car-electric
+        device_class: problem
+        state: "{{ warning_reason | trim != '' }}"
+        attributes:
+          reason: "{{ warning_reason | trim }}"
+          level_pct: "{{ soc }}"
+          warning_pct: "{{ warning_pct }}"
+          cheapest_price_c: "{{ cheapest_c }}"
+          prices_until: "{{ prices_until }}"
+          at_home: "{{ at_home }}"
+          plugged_in: "{{ plugged_in }}"
+    sensor:
+      - name: EV charge control
+        unique_id: ev_charge_control
+        icon: mdi:ev-station
+        state: "{{ wanted | trim }}"
+        attributes:
+          mode: "{{ mode }}"
+          status: "{{ status | trim }}"
+          price_now_c: "{{ price_now_c }}"
+          price_limit_c: "{{ limit_c }}"
+          slots: "{{ plan.slots }}"
+          next: "{{ plan.next }}"
+          remaining_kwh: "{{ plan.remaining_kwh }}"
+          received_kwh: "{{ plan.received_kwh }}"
+          estimate_eur: "{{ plan.estimate_eur }}"
+          sufficient: "{{ plan.sufficient }}"
+          ready_time: "{{ plan.ready }}"
+          house_other_kw: "{{ other_kw }}"
+          level_pct: "{{ soc }}"
+          target_pct: "{{ target }}"
+          load_limit_kw: "{{ load_limit }}"
+          load_block: "{{ load_block }}"
+          default_slots: "{{ default_forecast.slots }}"
+          default_estimate_pct: "{{ default_forecast.estimate_pct }}"
+          default_time: "{{ default_forecast.time }}"
+          damping: "{{ hold }}"
+
+# ---------------------------------------------------------------------
+#  Automations
+# ---------------------------------------------------------------------
+automation:
+  # Push the decision to the charger. Runs on change and every 5 min as a safeguard.
+  - id: ev_control_charger
+    alias: EV – control charger
+    mode: queued
+    triggers:
+      - trigger: state
+        entity_id: sensor.ev_charge_control
+      - trigger: state
+        entity_id: sensor.go_echarger_000000_car_state
+      - trigger: time_pattern
+        minutes: "/5"
+    conditions:
+      - condition: template
+        value_template: "{{ states('sensor.ev_charge_control') in ['charge', 'wait'] }}"
+    actions:
+      - variables:
+          frc: select.go_echarger_000000_force_state
+          lmo: select.go_echarger_000000_logic_mode
+          frc_opts: "{{ state_attr('select.go_echarger_000000_force_state', 'options') or [] }}"
+          lmo_opts: "{{ state_attr('select.go_echarger_000000_logic_mode', 'options') or [] }}"
+          wanted: >-
+            {% set i = 2 if is_state('sensor.ev_charge_control', 'charge') else 1 %}
+            {{ frc_opts[i] if frc_opts | count > 2 else '' }}
+      - if:
+          - condition: template
+            value_template: "{{ lmo_opts | count > 0 and states(lmo) != lmo_opts[0] }}"
+        then:
+          - action: select.select_option
+            target:
+              entity_id: "{{ lmo }}"
+            data:
+              option: "{{ lmo_opts[0] }}"
+      - if:
+          - condition: template
+            value_template: "{{ wanted != '' and states(frc) != wanted }}"
+        then:
+          - action: select.select_option
+            target:
+              entity_id: "{{ frc }}"
+            data:
+              option: "{{ wanted }}"
+
+  # When switching to Overnight or when the car is plugged in: reset the counter
+  - id: ev_reset_session_start
+    alias: EV – reset session start reading
+    triggers:
+      - trigger: state
+        entity_id: input_select.ev_charge_mode
+        to: Overnight
+      - trigger: state
+        entity_id: sensor.go_echarger_000000_car_state
+        from: Idle
+    actions:
+      - action: input_number.set_value
+        target:
+          entity_id: input_number.ev_session_start_wh
+        data:
+          value: "{{ states('sensor.go_echarger_000000_energy_charged') | float(0) | round(0) }}"
+
+  # Return to Default when the car is unplugged
+  - id: ev_default_on_unplug
+    alias: EV – return to Default when unplugged
+    triggers:
+      - trigger: state
+        entity_id: sensor.go_echarger_000000_car_state
+        to: Idle
+        for: "00:01:00"
+    conditions:
+      - condition: state
+        entity_id: input_select.ev_charge_mode
+        state: [Forced, Overnight]
+    actions:
+      - action: input_select.select_option
+        target:
+          entity_id: input_select.ev_charge_mode
+        data:
+          option: Default
+
+  # Overnight mode ends at the ready time
+  - id: ev_default_after_ready_time
+    alias: EV – Overnight mode ends
+    triggers:
+      - trigger: time
+        at: input_datetime.ev_ready_time
+    conditions:
+      - condition: state
+        entity_id: input_select.ev_charge_mode
+        state: Overnight
+    actions:
+      - action: input_select.select_option
+        target:
+          entity_id: input_select.ev_charge_mode
+        data:
+          option: Default
