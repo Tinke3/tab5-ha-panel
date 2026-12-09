@@ -1,0 +1,2085 @@
+# =====================================================================
+#  M5Stack Tab5 (ST7121) – Eteisen ohjausnäyttö (ESPHome + LVGL)
+#  1280 x 720 vaaka-asento (USB-C oikealla)
+#
+#  Sivut (vasen navigointipalkki):  Koti  |  Sisäilma  |  Sähköauto  |  Kamerat
+#  Näyttö sammuu ${idle_timeout} käyttämättömyyden jälkeen. Kosketus ja
+#  liike eteisessä herättävät, HA:sta myös napilla "Herätä näyttö".
+#
+#  Yksi tiedosto (sähköautosivu on mukana). HA:ssa: ha/ev_lataus.yaml -paketti
+#  ja ha/saa_sensorit.yaml -templatet, sekä laitteelle "Allow the device to
+#  perform Home Assistant actions".
+#
+#  Entiteettien nimet ovat esimerkkejä: vaihda ne omiksesi (ks. README).
+# =====================================================================
+
+substitutions:
+  name: tab5-eteinen
+  friendly_name: Tab5 Eteinen
+  idle_timeout: 90s
+  kirkkaus: "80%"
+  # go-eCharger-laturin entiteettien etuliite (esim. go_echarger_123456)
+  laturi: go_echarger_000000
+  # Auton integraation (esim. MySkoda) entiteettien etuliite
+  auto: oma_auto
+  # Kamerakuvat haetaan Home Assistantin kautta
+  ha_url: !secret ha_url           # secrets.yaml: ha_url: "http://homeassistant.local:8123"
+  ha_token: !secret ha_token       # secrets.yaml: ha_token: "pitkäikäinen tunnus"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  on_boot:
+    - priority: -100
+      then:
+        - lvgl.page.show: sivu_koti     # paketin sivu olisi muuten ensimmäinen
+        - script.execute: { id: korosta_nav, i: 0 }
+
+esp32:
+  variant: esp32p4
+  cpu_frequency: 360MHz      # 400 MHz on vielä kokeellinen
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+    advanced:
+      enable_idf_experimental_features: true
+
+psram:
+  mode: hex
+  speed: 200MHz
+
+esp32_hosted:
+  variant: esp32c6
+  clk_pin: GPIO12
+  cmd_pin: GPIO13
+  d0_pin: GPIO11
+  d1_pin: GPIO10
+  d2_pin: GPIO9
+  d3_pin: GPIO8
+  reset_pin: GPIO15
+  slot: 1
+
+logger:
+  hardware_uart: USB_SERIAL_JTAG
+  level: INFO
+
+# --- Nämä kolme osiota: käytä ESPHome Builderin laitteelle generoimia ---
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "Tab5 Fallback"
+    password: !secret fallback_password
+# ----------------------------------------------------------------------
+
+captive_portal:
+
+# ---------------------------------------------------------------------
+#  Laitteisto
+# ---------------------------------------------------------------------
+i2c:
+  - id: bsp_bus
+    sda: GPIO31
+    scl: GPIO32
+    frequency: 400kHz
+
+esp_ldo:
+  - voltage: 2.5V
+    channel: 3
+
+pi4ioe5v6408:
+  - id: pi4ioe1
+    address: 0x43
+  - id: pi4ioe2
+    address: 0x44
+
+switch:
+  - platform: gpio
+    id: wifi_power
+    name: "WiFi Power"
+    entity_category: config
+    pin:
+      pi4ioe5v6408: pi4ioe2
+      number: 0
+    restore_mode: ALWAYS_ON
+  - platform: gpio
+    id: charge_enable
+    name: "Akun lataus"
+    entity_category: config
+    pin:
+      pi4ioe5v6408: pi4ioe2
+      number: 7
+    restore_mode: ALWAYS_ON
+
+display:
+  - platform: mipi_dsi
+    id: lcd
+    model: M5STACK-TAB5-ST7121
+    dimensions:
+      width: 720
+      height: 1280
+    reset_pin:
+      pi4ioe5v6408: pi4ioe1
+      number: 4
+    auto_clear_enabled: false
+    update_interval: never
+
+touchscreen:
+  # ST7121: kosketus toimii kyselyllä ja kiinteällä kalibroinnilla
+  # (keskeytyslinja GPIO23 ja resoluution luku piiriltä eivät toimineet).
+  - platform: st7123
+    id: touch
+    i2c_id: bsp_bus
+    display: lcd
+    address: 0x55
+    update_interval: 50ms
+    reset_pin:
+      pi4ioe5v6408: pi4ioe1
+      number: 5
+    # Kosketuksen raakakoordinaatit vastaavat näytön omaa pystykoordinaatistoa;
+    # LVGL kääntää sekä kuvan että kosketuksen (rotation: 90 alla).
+    calibration:
+      x_min: 0
+      x_max: 720
+      y_min: 0
+      y_max: 1280
+    on_release:
+      - if:
+          condition: lvgl.is_paused
+          then:
+            - script.execute: herata
+
+output:
+  - platform: ledc
+    pin: GPIO22
+    id: backlight_pwm
+    frequency: 1000Hz
+
+light:
+  - platform: monochromatic
+    output: backlight_pwm
+    name: "Taustavalo"
+    id: backlight
+    restore_mode: ALWAYS_ON
+    default_transition_length: 300ms
+
+time:
+  - platform: homeassistant
+    id: ha_time
+    timezone: Europe/Helsinki
+    on_time_sync:
+      then:
+        - script.execute: paivita_kello
+    on_time:
+      - seconds: 0
+        then:
+          - script.execute: paivita_kello
+
+# ---------------------------------------------------------------------
+#  Fontit ja värit
+# ---------------------------------------------------------------------
+font:
+  - file: "gfonts://Roboto"
+    id: f_s
+    size: 26
+    glyphs: &tekstit " !\"%()+,-./:;?0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzÄÖÅäöå°–€·"
+  - file: "gfonts://Roboto"
+    id: f_pieni
+    size: 20
+    glyphs: *tekstit
+  - file: "gfonts://Roboto"
+    id: f_m
+    size: 34
+    glyphs: *tekstit
+  - file: "gfonts://Roboto@700"
+    id: f_l
+    size: 48
+    glyphs: "0123456789.,-–°: cmkWhÄÖ/"
+  - file: "gfonts://Roboto@700"
+    id: f_xl
+    size: 140
+    glyphs: "0123456789.,-–°:"
+  - file: "gfonts://Roboto@700"
+    id: f_kello
+    size: 44
+    glyphs: "0123456789:-"
+  # Material Design Icons
+  - file: &mdi
+      type: web
+      url: "https://raw.githubusercontent.com/Templarian/MaterialDesign-Webfont/master/fonts/materialdesignicons-webfont.ttf"
+    id: f_saa_iso
+    size: 150
+    glyphs: &saa_glyphs
+      - "\U000F0594"   # clear-night
+      - "\U000F0590"   # cloudy
+      - "\U000F0026"   # exceptional
+      - "\U000F0591"   # fog
+      - "\U000F0592"   # hail
+      - "\U000F0593"   # lightning
+      - "\U000F067E"   # lightning-rainy
+      - "\U000F0595"   # partlycloudy
+      - "\U000F0596"   # pouring
+      - "\U000F0597"   # rainy
+      - "\U000F0598"   # snowy
+      - "\U000F067F"   # snowy-rainy
+      - "\U000F0599"   # sunny
+      - "\U000F059D"   # windy
+      - "\U000F059E"   # windy-variant
+      - "\U000F0F2F"   # tuntematon
+  - file: *mdi
+    id: f_saa_pieni
+    size: 72
+    glyphs: *saa_glyphs
+  - file: *mdi
+    id: f_ikoni
+    size: 56
+    glyphs:
+      - "\U000F02DC"   # home
+      - "\U000F050F"   # thermometer
+      - "\U000F0B6C"   # car-electric
+      - "\U000F07AE"   # cctv
+
+  # --- Sähköautosivu ---
+  - file: "gfonts://Roboto"
+    id: f_ev_s
+    size: 26
+    glyphs: &ev_glyphs " !\"%()+,-./:;?0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzÄÖÅäöå°–€·"
+  - file: "gfonts://Roboto"
+    id: f_ev_m
+    size: 34
+    glyphs: *ev_glyphs
+  - file: "gfonts://Roboto@700"
+    id: f_ev_l
+    size: 80
+    glyphs: "0123456789.,-– %c"
+  - file:
+      type: web
+      url: "https://raw.githubusercontent.com/Templarian/MaterialDesign-Webfont/master/fonts/materialdesignicons-webfont.ttf"
+    id: f_ev_ico
+    size: 56
+    glyphs:
+      - "\U000F0241"   # flash            – lataa heti
+      - "\U000F0594"   # weather-night    – aamuksi
+      - "\U000F0114"   # cash             – hintaraja
+      - "\U000F0415"   # plus
+      - "\U000F0374"   # minus
+
+
+color:
+  - id: c_bg
+    hex: "101418"
+  - id: c_card
+    hex: "1E252D"
+  - id: c_dim
+    hex: "8A96A3"
+  - id: c_on
+    hex: "2ECC71"
+  - id: c_warn
+    hex: "FF9F43"
+  - id: c_alarm
+    hex: "FF5252"
+
+  # --- Sähköautosivu ---
+  - id: ev_bg
+    hex: "101418"
+  - id: ev_card
+    hex: "1E252D"
+  - id: ev_dim
+    hex: "8A96A3"
+  - id: ev_on
+    hex: "2ECC71"
+  - id: ev_btn
+    hex: "2A333D"
+
+
+# ---------------------------------------------------------------------
+#  Skriptit
+# ---------------------------------------------------------------------
+script:
+  - id: herata
+    then:
+      - lvgl.resume:
+      - lvgl.widget.redraw:
+      - lambda: lv_display_trigger_activity(nullptr);
+      - light.turn_on:
+          id: backlight
+          brightness: ${kirkkaus}
+
+  - id: paivita_kello
+    then:
+      - lvgl.label.update:
+          id: lbl_kello
+          text: !lambda |-
+            auto t = id(ha_time).now();
+            return t.is_valid() ? t.strftime("%H:%M") : std::string("--:--");
+      - lvgl.label.update:
+          id: lbl_pvm
+          text: !lambda |-
+            static const char *pv[] = {"", "sunnuntai", "maanantai", "tiistai", "keskiviikko",
+                                       "torstai", "perjantai", "lauantai"};
+            auto t = id(ha_time).now();
+            if (!t.is_valid()) return std::string("");
+            return str_sprintf("%s %d.%d.", pv[t.day_of_week], t.day_of_month, t.month);
+      - lvgl.label.update:
+          id: lbl_iso_kello
+          text: !lambda |-
+            auto t = id(ha_time).now();
+            return t.is_valid() ? t.strftime("%H:%M") : std::string("--:--");
+      - lvgl.label.update:
+          id: lbl_iso_pvm
+          text: !lambda |-
+            static const char *pv[] = {"", "Sunnuntai", "Maanantai", "Tiistai", "Keskiviikko",
+                                       "Torstai", "Perjantai", "Lauantai"};
+            auto t = id(ha_time).now();
+            if (!t.is_valid()) return std::string("");
+            return str_sprintf("%s %d.%d.", pv[t.day_of_week], t.day_of_month, t.month);
+
+  # Navigointipalkin korostus: 0 = Koti, 1 = Sisäilma, 2 = Sähköauto, 3 = Kamerat
+  - id: korosta_nav
+    parameters:
+      i: int
+    then:
+      - lambda: |-
+          lv_obj_t *n[] = {id(nav_koti), id(nav_ilma), id(nav_ev), id(nav_kamerat)};
+          // kamerasivun tila: ruudukko (1) tai iso kuva (2), muualla 0
+          if (i != 3) id(kamera_tila) = 0;
+          else if (id(kamera_tila) == 0) id(kamera_tila) = 1;
+          for (int k = 0; k < 4; k++) {
+            lv_obj_set_style_text_color(n[k], k == i ? lv_color_hex(0x2ECC71) : lv_color_hex(0x8A96A3), 0);
+          }
+          // Kotisivulla on iso kello, joten yläpalkin kello piiloon
+          if (i == 0) { lv_obj_set_hidden(id(lbl_kello), true); lv_obj_set_hidden(id(lbl_pvm), true); }
+          else { lv_obj_set_hidden(id(lbl_kello), false); lv_obj_set_hidden(id(lbl_pvm), false); }
+
+  # Sääikoni ja suomenkielinen teksti. kohde: 0 = nyt, 1–8 = ennuste +3 ... +24 h
+  - id: aseta_saatila
+    parameters:
+      tila: string
+      kohde: int
+    then:
+      - lambda: |-
+          struct W { const char *key; const char *icon; const char *fi; };
+          static const W taulu[] = {
+            {"clear-night", "\U000F0594", "Selkeää"},      {"cloudy", "\U000F0590", "Pilvistä"},
+            {"exceptional", "\U000F0026", "Poikkeuksellinen"}, {"fog", "\U000F0591", "Sumua"},
+            {"hail", "\U000F0592", "Raekuuroja"},          {"lightning", "\U000F0593", "Ukkosta"},
+            {"lightning-rainy", "\U000F067E", "Ukkoskuuroja"}, {"partlycloudy", "\U000F0595", "Puolipilvistä"},
+            {"pouring", "\U000F0596", "Rankkasadetta"},    {"rainy", "\U000F0597", "Sadetta"},
+            {"snowy", "\U000F0598", "Lumisadetta"},        {"snowy-rainy", "\U000F067F", "Räntää"},
+            {"sunny", "\U000F0599", "Aurinkoista"},        {"windy", "\U000F059D", "Tuulista"},
+            {"windy-variant", "\U000F059E", "Tuulista, pilvistä"},
+          };
+          const char *icon = "\U000F0F2F", *fi = "–";
+          for (auto &w : taulu) if (tila == w.key) { icon = w.icon; fi = w.fi; break; }
+          lv_obj_t *ikonit[] = {id(ico_nyt), id(ico_h1), id(ico_h2), id(ico_h3), id(ico_h4),
+                                id(ico_h5), id(ico_h6), id(ico_h7), id(ico_h8)};
+          if (kohde < 0 || kohde > 8) return;
+          lv_label_set_text(ikonit[kohde], icon);
+          if (kohde == 0) lv_label_set_text(id(lbl_tila_nyt), fi);
+
+
+  # --- Sähköautosivu ---
+  # Korostaa valitun tilan ja näyttää sen asetuskortin
+  - id: ev_nayta_tila
+    parameters:
+      tila: string
+    then:
+      - lambda: |-
+          struct T { const char *nimi; lv_obj_t *nappi; lv_obj_t *kortti; };
+          T t[] = {
+            {"Pakotettu", id(btn_ev_heti),   id(kortti_ev_heti)},
+            {"Aamuksi",   id(btn_ev_aamu),   id(kortti_ev_aamu)},
+            {"Oletus",    id(btn_ev_raja),   id(kortti_ev_raja)},
+          };
+          for (auto &e : t) {
+            bool val = (tila == e.nimi);
+            if (val) {
+              lv_obj_add_state(e.nappi, LV_STATE_CHECKED);
+              lv_obj_set_hidden(e.kortti, false);
+            } else {
+              lv_obj_clear_state(e.nappi, LV_STATE_CHECKED);
+              lv_obj_set_hidden(e.kortti, true);
+            }
+          }
+
+  - id: ev_valitse
+    parameters:
+      tila: string
+    then:
+      - script.execute:              # välitön palaute, HA vahvistaa perässä
+          id: ev_nayta_tila
+          tila: !lambda return tila;
+      - homeassistant.action:
+          action: input_select.select_option
+          data:
+            entity_id: input_select.ev_lataustila
+            option: !lambda return tila;
+
+  # Pörssihinnan väri: vihreä <= hintaraja, oranssi <= hintaraja + 20 %, muuten punainen
+  - id: ev_hintavari
+    then:
+      - lambda: |-
+          float h = id(ev_hinta).state, r = id(ev_raja).state;
+          lv_color_t c = lv_color_hex(0xFFFFFF);
+          if (!std::isnan(h) && !std::isnan(r)) {
+            if (h <= r) c = lv_color_hex(0x2ECC71);
+            else if (h <= r * 1.2f) c = lv_color_hex(0xFF9F43);
+            else c = lv_color_hex(0xFF5252);
+          }
+          lv_obj_set_style_text_color(id(lbl_ev_hinta), c, 0);
+
+  # Hintaraja-kortin arvio varauksesta valmistumisaikaan mennessä
+  - id: ev_raja_arvio
+    then:
+      - lvgl.label.update:
+          id: lbl_ev_raja_arvio
+          text: !lambda |-
+            std::string klo = id(ev_oletus_klo).state;
+            float a = id(ev_oletus_arvio).state;
+            if (klo.empty()) klo = "--:--";
+            if (std::isnan(a)) return "Arvio akun varauksesta klo " + klo + ": –";
+            return "Arvio akun varauksesta klo " + klo + str_sprintf(": %.0f %%", a);
+
+  - id: ev_aika_muuta
+    parameters:
+      minuutit: int
+    then:
+      - homeassistant.action:
+          action: input_datetime.set_datetime
+          data:
+            entity_id: input_datetime.ev_valmis_klo
+            time: !lambda |-
+              int h = 7, m = 0;
+              sscanf(id(ev_valmis).state.c_str(), "%d:%d", &h, &m);
+              int t = ((h * 60 + m + minuutit) % 1440 + 1440) % 1440;
+              return str_sprintf("%02d:%02d:00", t / 60, t % 60);
+
+  - id: ev_numero_muuta
+    parameters:
+      entiteetti: string
+      nykyinen: float
+      askel: float
+      ala: float
+      yla: float
+    then:
+      - homeassistant.action:
+          action: input_number.set_value
+          data:
+            entity_id: !lambda return entiteetti;
+            value: !lambda |-
+              float v = std::isnan(nykyinen) ? ala : nykyinen;
+              v = std::min(yla, std::max(ala, v + askel));
+              return str_sprintf("%.1f", v);
+
+  # Kamerat: avaa yksi kamera isona (nimi = etupiha, takapiha, ...)
+  - id: avaa_kamera
+    parameters:
+      nimi: string
+    then:
+      - lambda: |-
+          id(kamera_tila) = 2;
+          std::string otsikko = nimi;
+          if (!otsikko.empty()) otsikko[0] = toupper(otsikko[0]);
+          lv_label_set_text(id(lbl_kamera_iso), otsikko.c_str());
+      - online_image.set_url:
+          id: kuva_iso
+          url: !lambda 'return std::string("${ha_url}/api/camera_proxy/camera.cam_") + nimi + "_high?width=1104&height=621";'
+      - lvgl.page.show: sivu_kamera_iso
+      - script.execute: { id: korosta_nav, i: 3 }
+
+  - id: kirjaa_tunnistus
+    parameters:
+      teksti: string
+    then:
+      - lambda: |-
+          auto t = id(ha_time).now();
+          std::string rivi = (t.is_valid() ? t.strftime("%H:%M") : std::string("--:--")) + "  " + teksti;
+          std::string &l = id(tunnistukset);
+          l = rivi + (l.empty() ? "" : "\n" + l);
+          // säilytä 6 viimeisintä
+          size_t pos = 0; int n = 0;
+          while (n < 6 && (pos = l.find('\n', pos)) != std::string::npos) { pos++; n++; }
+          if (n == 6) l = l.substr(0, pos - 1);
+          lv_label_set_text(id(lbl_tunnistukset), l.c_str());
+
+# ---------------------------------------------------------------------
+#  Kamerat: stillkuvat Home Assistantin camera_proxy-rajapinnasta.
+#  HA pienentää kuvan valmiiksi (width/height), Tab5 purkaa JPEG:n.
+#  Kameroiden entiteetit: camera.cam_<nimi>_high (esim. Frigate/Reolink).
+# ---------------------------------------------------------------------
+http_request:
+  verify_ssl: true
+  timeout: 10s
+
+globals:
+  - id: kamera_tila          # 0 = ei kamerasivulla, 1 = ruudukko, 2 = iso kuva
+    type: int
+    initial_value: "0"
+  - id: kamera_vuoro         # ruudukon kuvien päivitysvuoro 0..4
+    type: int
+    initial_value: "0"
+  - id: tunnistukset         # viimeisimmät tunnistukset rivinvaihdoin
+    type: std::string
+    initial_value: '""'
+
+image:
+  - platform: online_image
+    id: kuva_etupiha
+    url: "${ha_url}/api/camera_proxy/camera.cam_etupiha_high?width=352&height=198"
+    format: JPEG
+    type: RGB565
+    resize: 352x198
+    update_interval: never
+    request_headers:
+      Authorization: "Bearer ${ha_token}"
+    on_download_finished:
+      - lvgl.image.update: { id: img_etupiha, src: kuva_etupiha }
+    on_error:
+      - logger.log: "Kamerakuvan etupiha haku epäonnistui"
+  - platform: online_image
+    id: kuva_takapiha
+    url: "${ha_url}/api/camera_proxy/camera.cam_takapiha_high?width=352&height=198"
+    format: JPEG
+    type: RGB565
+    resize: 352x198
+    update_interval: never
+    request_headers:
+      Authorization: "Bearer ${ha_token}"
+    on_download_finished:
+      - lvgl.image.update: { id: img_takapiha, src: kuva_takapiha }
+    on_error:
+      - logger.log: "Kamerakuvan takapiha haku epäonnistui"
+  - platform: online_image
+    id: kuva_autokatos
+    url: "${ha_url}/api/camera_proxy/camera.cam_autokatos_high?width=352&height=198"
+    format: JPEG
+    type: RGB565
+    resize: 352x198
+    update_interval: never
+    request_headers:
+      Authorization: "Bearer ${ha_token}"
+    on_download_finished:
+      - lvgl.image.update: { id: img_autokatos, src: kuva_autokatos }
+    on_error:
+      - logger.log: "Kamerakuvan autokatos haku epäonnistui"
+  - platform: online_image
+    id: kuva_vaja
+    url: "${ha_url}/api/camera_proxy/camera.cam_vaja_high?width=352&height=198"
+    format: JPEG
+    type: RGB565
+    resize: 352x198
+    update_interval: never
+    request_headers:
+      Authorization: "Bearer ${ha_token}"
+    on_download_finished:
+      - lvgl.image.update: { id: img_vaja, src: kuva_vaja }
+    on_error:
+      - logger.log: "Kamerakuvan vaja haku epäonnistui"
+  - platform: online_image
+    id: kuva_varasto
+    url: "${ha_url}/api/camera_proxy/camera.cam_varasto_high?width=352&height=198"
+    format: JPEG
+    type: RGB565
+    resize: 352x198
+    update_interval: never
+    request_headers:
+      Authorization: "Bearer ${ha_token}"
+    on_download_finished:
+      - lvgl.image.update: { id: img_varasto, src: kuva_varasto }
+    on_error:
+      - logger.log: "Kamerakuvan varasto haku epäonnistui"
+  - platform: online_image
+    id: kuva_iso
+    url: "${ha_url}/api/camera_proxy/camera.cam_etupiha_high?width=1104&height=621"
+    format: JPEG
+    type: RGB565
+    resize: 1104x621
+    update_interval: never
+    request_headers:
+      Authorization: "Bearer ${ha_token}"
+    on_download_finished:
+      - lvgl.image.update: { id: img_iso, src: kuva_iso }
+    on_error:
+      - logger.log: "Ison kamerakuvan haku epäonnistui"
+
+# Yksi kuvahaku kerrallaan: ruudukossa kukin kuva päivittyy 10 s välein
+# (vuorotellen 2 s välein), isossa näkymässä kuva päivittyy 2 s välein.
+interval:
+  - interval: 2s
+    then:
+      - if:
+          condition:
+            lambda: 'return id(kamera_tila) == 1;'
+          then:
+            - lambda: |-
+                switch (id(kamera_vuoro)) {
+                  case 0: id(kuva_etupiha).update(); break;
+                  case 1: id(kuva_takapiha).update(); break;
+                  case 2: id(kuva_autokatos).update(); break;
+                  case 3: id(kuva_vaja).update(); break;
+                  default: id(kuva_varasto).update(); break;
+                }
+                id(kamera_vuoro) = (id(kamera_vuoro) + 1) % 5;
+      - if:
+          condition:
+            lambda: 'return id(kamera_tila) == 2;'
+          then:
+            - component.update: kuva_iso
+
+# Henkilö- ja ajoneuvotunnistukset. Henkilö etupihalla tai autokatoksessa
+# herättää näytön ja avaa kameran ison kuvan.
+binary_sensor:
+  # Liike eteisessä herättää näytön (näyttö sammuu taas ${idle_timeout}
+  # viimeisen liikkeen tai kosketuksen jälkeen)
+  - platform: homeassistant
+    id: liike_eteinen
+    entity_id: binary_sensor.liiketunnistin_eteinen_occupancy
+    on_press:
+      - script.execute: herata
+
+  # Sähköauton latausvaroitus (HA: binary_sensor.ev_latausvaroitus)
+  - platform: homeassistant
+    id: ev_varoitus
+    entity_id: binary_sensor.ev_latausvaroitus
+    on_state:
+      - lambda: 'lv_obj_set_hidden(id(merkki_ev_varoitus), !x);'
+  - platform: homeassistant
+    id: hlo_etupiha
+    entity_id: binary_sensor.cam_etupiha_person_detected
+    on_press:
+      - script.execute: { id: kirjaa_tunnistus, teksti: "Henkilö etupihalla" }
+      - script.execute: { id: avaa_kamera, nimi: "etupiha" }
+      - script.execute: herata
+  - platform: homeassistant
+    id: auto_etupiha
+    entity_id: binary_sensor.cam_etupiha_vehicle_detected
+    on_press:
+      - script.execute: { id: kirjaa_tunnistus, teksti: "Ajoneuvo etupihalla" }
+  - platform: homeassistant
+    id: hlo_autokatos
+    entity_id: binary_sensor.cam_autokatos_person_detected
+    on_press:
+      - script.execute: { id: kirjaa_tunnistus, teksti: "Henkilö autokatoksessa" }
+      - script.execute: { id: avaa_kamera, nimi: "autokatos" }
+      - script.execute: herata
+  - platform: homeassistant
+    id: auto_autokatos
+    entity_id: binary_sensor.cam_autokatos_vehicle_detected
+    on_press:
+      - script.execute: { id: kirjaa_tunnistus, teksti: "Ajoneuvo autokatoksessa" }
+  - platform: homeassistant
+    id: hlo_takapiha
+    entity_id: binary_sensor.cam_takapiha_person_detected
+    on_press:
+      - script.execute: { id: kirjaa_tunnistus, teksti: "Henkilö takapihalla" }
+  - platform: homeassistant
+    id: auto_takapiha
+    entity_id: binary_sensor.cam_takapiha_vehicle_detected
+    on_press:
+      - script.execute: { id: kirjaa_tunnistus, teksti: "Ajoneuvo takapihalla" }
+  - platform: homeassistant
+    id: hlo_vaja
+    entity_id: binary_sensor.cam_vaja_person_detected
+    on_press:
+      - script.execute: { id: kirjaa_tunnistus, teksti: "Henkilö vajalla" }
+  - platform: homeassistant
+    id: auto_vaja
+    entity_id: binary_sensor.cam_vaja_vehicle_detected
+    on_press:
+      - script.execute: { id: kirjaa_tunnistus, teksti: "Ajoneuvo vajalla" }
+
+# ---------------------------------------------------------------------
+#  HA:sta painettava nappi: herättää näytön (esim. liike eteisessä,
+#  henkilö etupihalla)
+# ---------------------------------------------------------------------
+button:
+  - platform: template
+    id: btn_herata
+    name: "Herätä näyttö"
+    icon: mdi:monitor-shimmer
+    on_press:
+      - script.execute: herata
+
+# ---------------------------------------------------------------------
+#  Data Home Assistantista – Koti-sivu
+# ---------------------------------------------------------------------
+text_sensor:
+  # --- Ennuste 24 h (3 h välein) ---
+  - platform: homeassistant
+    id: h1_olomuoto
+    entity_id: sensor.saa_ennuste_3h
+    attribute: olomuoto
+    on_value:
+      - script.execute: { id: aseta_saatila, tila: !lambda return x;, kohde: 1 }
+  - platform: homeassistant
+    id: h1_klo
+    entity_id: sensor.saa_ennuste_3h
+    attribute: klo
+    on_value: [lvgl.label.update: { id: lbl_h1_klo, text: !lambda return x; }]
+  - platform: homeassistant
+    id: h2_olomuoto
+    entity_id: sensor.saa_ennuste_6h
+    attribute: olomuoto
+    on_value:
+      - script.execute: { id: aseta_saatila, tila: !lambda return x;, kohde: 2 }
+  - platform: homeassistant
+    id: h2_klo
+    entity_id: sensor.saa_ennuste_6h
+    attribute: klo
+    on_value: [lvgl.label.update: { id: lbl_h2_klo, text: !lambda return x; }]
+  - platform: homeassistant
+    id: h3_olomuoto
+    entity_id: sensor.saa_ennuste_9h
+    attribute: olomuoto
+    on_value:
+      - script.execute: { id: aseta_saatila, tila: !lambda return x;, kohde: 3 }
+  - platform: homeassistant
+    id: h3_klo
+    entity_id: sensor.saa_ennuste_9h
+    attribute: klo
+    on_value: [lvgl.label.update: { id: lbl_h3_klo, text: !lambda return x; }]
+  - platform: homeassistant
+    id: h4_olomuoto
+    entity_id: sensor.saa_ennuste_12h
+    attribute: olomuoto
+    on_value:
+      - script.execute: { id: aseta_saatila, tila: !lambda return x;, kohde: 4 }
+  - platform: homeassistant
+    id: h4_klo
+    entity_id: sensor.saa_ennuste_12h
+    attribute: klo
+    on_value: [lvgl.label.update: { id: lbl_h4_klo, text: !lambda return x; }]
+  - platform: homeassistant
+    id: h5_olomuoto
+    entity_id: sensor.saa_ennuste_15h
+    attribute: olomuoto
+    on_value:
+      - script.execute: { id: aseta_saatila, tila: !lambda return x;, kohde: 5 }
+  - platform: homeassistant
+    id: h5_klo
+    entity_id: sensor.saa_ennuste_15h
+    attribute: klo
+    on_value: [lvgl.label.update: { id: lbl_h5_klo, text: !lambda return x; }]
+  - platform: homeassistant
+    id: h6_olomuoto
+    entity_id: sensor.saa_ennuste_18h
+    attribute: olomuoto
+    on_value:
+      - script.execute: { id: aseta_saatila, tila: !lambda return x;, kohde: 6 }
+  - platform: homeassistant
+    id: h6_klo
+    entity_id: sensor.saa_ennuste_18h
+    attribute: klo
+    on_value: [lvgl.label.update: { id: lbl_h6_klo, text: !lambda return x; }]
+  - platform: homeassistant
+    id: h7_olomuoto
+    entity_id: sensor.saa_ennuste_21h
+    attribute: olomuoto
+    on_value:
+      - script.execute: { id: aseta_saatila, tila: !lambda return x;, kohde: 7 }
+  - platform: homeassistant
+    id: h7_klo
+    entity_id: sensor.saa_ennuste_21h
+    attribute: klo
+    on_value: [lvgl.label.update: { id: lbl_h7_klo, text: !lambda return x; }]
+  - platform: homeassistant
+    id: h8_olomuoto
+    entity_id: sensor.saa_ennuste_24h
+    attribute: olomuoto
+    on_value:
+      - script.execute: { id: aseta_saatila, tila: !lambda return x;, kohde: 8 }
+  - platform: homeassistant
+    id: h8_klo
+    entity_id: sensor.saa_ennuste_24h
+    attribute: klo
+    on_value: [lvgl.label.update: { id: lbl_h8_klo, text: !lambda return x; }]
+
+  - platform: homeassistant
+    id: saa_nyt
+    entity_id: weather.forecast_home
+    on_value:
+      - script.execute: { id: aseta_saatila, tila: !lambda return x;, kohde: 0 }
+
+  # --- Sähköautosivu ---
+  - platform: homeassistant
+    id: ev_tila
+    entity_id: input_select.ev_lataustila
+    on_value:
+      - script.execute:
+          id: ev_nayta_tila
+          tila: !lambda return x;
+
+  - platform: homeassistant
+    id: ev_selite
+    entity_id: sensor.ev_latausohjaus
+    attribute: selite
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_selite
+          text: !lambda return x;
+
+  - platform: homeassistant
+    id: ev_paatos
+    entity_id: sensor.ev_latausohjaus
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_selite
+          text_color: !lambda 'return x == "lataa" ? lv_color_hex(0x2ECC71) : lv_color_hex(0xFFFFFF);'
+
+  - platform: homeassistant
+    id: ev_jaksot
+    entity_id: sensor.ev_latausohjaus
+    attribute: jaksot
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_jaksot
+          text: !lambda 'return x.empty() ? std::string("Latausjaksot: –") : "Latausjaksot klo " + x;'
+
+  - platform: homeassistant
+    id: ev_oletus_jaksot
+    entity_id: sensor.ev_latausohjaus
+    attribute: oletus_jaksot
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_raja_jaksot
+          text: !lambda |-
+            if (x.empty()) return std::string("Latausjaksot: ei hintarajan alittavia jaksoja ennen klo ") + id(ev_oletus_klo).state;
+            return "Latausjaksot klo " + x;
+
+  - platform: homeassistant
+    id: ev_oletus_klo
+    entity_id: sensor.ev_latausohjaus
+    attribute: oletus_klo
+    on_value:
+      - script.execute: ev_raja_arvio
+
+  - platform: homeassistant
+    id: ev_valmis
+    entity_id: input_datetime.ev_valmis_klo
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_valmis
+          text: !lambda 'return x.substr(0, 5);'
+
+  - platform: homeassistant
+    id: ev_auto
+    entity_id: sensor.${laturi}_car_state
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_auto
+          text: !lambda |-
+            if (x == "Idle") return std::string("Ei kytketty");
+            if (x == "Charging") return std::string("Lataa");
+            if (x == "WaitCar") return std::string("Odottaa autoa");
+            if (x == "Complete") return std::string("Kytketty, ei lataa");
+            if (x == "Error") return std::string("Virhe");
+            return x;
+
+
+sensor:
+  - platform: homeassistant
+    id: t_ulko
+    entity_id: sensor.ruuvi_ulko_temperature
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ulko
+          text: !lambda 'return std::isnan(x) ? std::string("--°") : str_sprintf("%.1f°", x);'
+
+  - platform: homeassistant
+    id: e_ylin
+    entity_id: sensor.saa_tanaan_ylin
+    on_value: &paivita_tanaan
+      - lvgl.label.update:
+          id: lbl_tanaan
+          text: !lambda |-
+            auto f = [](float v, const char *fmt) { return std::isnan(v) ? std::string("--") : str_sprintf(fmt, v); };
+            return "Ylin " + f(id(e_ylin).state, "%.0f°") + "  ·  Alin " + f(id(e_alin).state, "%.0f°") +
+                   "  ·  Sade " + f(id(e_sade).state, "%.1f mm") + "  ·  Tuuli " + f(id(e_tuuli).state, "%.0f m/s");
+  - platform: homeassistant
+    id: e_alin
+    entity_id: sensor.saa_tanaan_alin
+    on_value: *paivita_tanaan
+  - platform: homeassistant
+    id: e_sade
+    entity_id: sensor.saa_tanaan_sade
+    on_value: *paivita_tanaan
+  - platform: homeassistant
+    id: e_tuuli
+    entity_id: sensor.saa_tanaan_tuuli
+    on_value: *paivita_tanaan
+
+  # --- Ennuste 24 h: lämpötila, sade, tuntuu ---
+  - platform: homeassistant
+    id: h1_temp
+    entity_id: sensor.saa_ennuste_3h
+    on_value: [lvgl.label.update: { id: lbl_h1_temp, text: !lambda 'return std::isnan(x) ? std::string("--°") : str_sprintf("%.0f°", x);' }]
+  - platform: homeassistant
+    id: h1_sade
+    entity_id: sensor.saa_ennuste_3h
+    attribute: sade
+    on_value: [lvgl.label.update: { id: lbl_h1_sade, text: !lambda 'return std::isnan(x) ? std::string("-- mm") : str_sprintf("%.1f mm", x);' }]
+  - platform: homeassistant
+    id: h1_tuntuu
+    entity_id: sensor.saa_ennuste_3h
+    attribute: tuntuu
+    on_value: [lvgl.label.update: { id: lbl_h1_tuntuu, text: !lambda 'return std::isnan(x) ? std::string("") : str_sprintf("tuntuu %.0f°", x);' }]
+  - platform: homeassistant
+    id: h2_temp
+    entity_id: sensor.saa_ennuste_6h
+    on_value: [lvgl.label.update: { id: lbl_h2_temp, text: !lambda 'return std::isnan(x) ? std::string("--°") : str_sprintf("%.0f°", x);' }]
+  - platform: homeassistant
+    id: h2_sade
+    entity_id: sensor.saa_ennuste_6h
+    attribute: sade
+    on_value: [lvgl.label.update: { id: lbl_h2_sade, text: !lambda 'return std::isnan(x) ? std::string("-- mm") : str_sprintf("%.1f mm", x);' }]
+  - platform: homeassistant
+    id: h2_tuntuu
+    entity_id: sensor.saa_ennuste_6h
+    attribute: tuntuu
+    on_value: [lvgl.label.update: { id: lbl_h2_tuntuu, text: !lambda 'return std::isnan(x) ? std::string("") : str_sprintf("tuntuu %.0f°", x);' }]
+  - platform: homeassistant
+    id: h3_temp
+    entity_id: sensor.saa_ennuste_9h
+    on_value: [lvgl.label.update: { id: lbl_h3_temp, text: !lambda 'return std::isnan(x) ? std::string("--°") : str_sprintf("%.0f°", x);' }]
+  - platform: homeassistant
+    id: h3_sade
+    entity_id: sensor.saa_ennuste_9h
+    attribute: sade
+    on_value: [lvgl.label.update: { id: lbl_h3_sade, text: !lambda 'return std::isnan(x) ? std::string("-- mm") : str_sprintf("%.1f mm", x);' }]
+  - platform: homeassistant
+    id: h3_tuntuu
+    entity_id: sensor.saa_ennuste_9h
+    attribute: tuntuu
+    on_value: [lvgl.label.update: { id: lbl_h3_tuntuu, text: !lambda 'return std::isnan(x) ? std::string("") : str_sprintf("tuntuu %.0f°", x);' }]
+  - platform: homeassistant
+    id: h4_temp
+    entity_id: sensor.saa_ennuste_12h
+    on_value: [lvgl.label.update: { id: lbl_h4_temp, text: !lambda 'return std::isnan(x) ? std::string("--°") : str_sprintf("%.0f°", x);' }]
+  - platform: homeassistant
+    id: h4_sade
+    entity_id: sensor.saa_ennuste_12h
+    attribute: sade
+    on_value: [lvgl.label.update: { id: lbl_h4_sade, text: !lambda 'return std::isnan(x) ? std::string("-- mm") : str_sprintf("%.1f mm", x);' }]
+  - platform: homeassistant
+    id: h4_tuntuu
+    entity_id: sensor.saa_ennuste_12h
+    attribute: tuntuu
+    on_value: [lvgl.label.update: { id: lbl_h4_tuntuu, text: !lambda 'return std::isnan(x) ? std::string("") : str_sprintf("tuntuu %.0f°", x);' }]
+  - platform: homeassistant
+    id: h5_temp
+    entity_id: sensor.saa_ennuste_15h
+    on_value: [lvgl.label.update: { id: lbl_h5_temp, text: !lambda 'return std::isnan(x) ? std::string("--°") : str_sprintf("%.0f°", x);' }]
+  - platform: homeassistant
+    id: h5_sade
+    entity_id: sensor.saa_ennuste_15h
+    attribute: sade
+    on_value: [lvgl.label.update: { id: lbl_h5_sade, text: !lambda 'return std::isnan(x) ? std::string("-- mm") : str_sprintf("%.1f mm", x);' }]
+  - platform: homeassistant
+    id: h5_tuntuu
+    entity_id: sensor.saa_ennuste_15h
+    attribute: tuntuu
+    on_value: [lvgl.label.update: { id: lbl_h5_tuntuu, text: !lambda 'return std::isnan(x) ? std::string("") : str_sprintf("tuntuu %.0f°", x);' }]
+  - platform: homeassistant
+    id: h6_temp
+    entity_id: sensor.saa_ennuste_18h
+    on_value: [lvgl.label.update: { id: lbl_h6_temp, text: !lambda 'return std::isnan(x) ? std::string("--°") : str_sprintf("%.0f°", x);' }]
+  - platform: homeassistant
+    id: h6_sade
+    entity_id: sensor.saa_ennuste_18h
+    attribute: sade
+    on_value: [lvgl.label.update: { id: lbl_h6_sade, text: !lambda 'return std::isnan(x) ? std::string("-- mm") : str_sprintf("%.1f mm", x);' }]
+  - platform: homeassistant
+    id: h6_tuntuu
+    entity_id: sensor.saa_ennuste_18h
+    attribute: tuntuu
+    on_value: [lvgl.label.update: { id: lbl_h6_tuntuu, text: !lambda 'return std::isnan(x) ? std::string("") : str_sprintf("tuntuu %.0f°", x);' }]
+  - platform: homeassistant
+    id: h7_temp
+    entity_id: sensor.saa_ennuste_21h
+    on_value: [lvgl.label.update: { id: lbl_h7_temp, text: !lambda 'return std::isnan(x) ? std::string("--°") : str_sprintf("%.0f°", x);' }]
+  - platform: homeassistant
+    id: h7_sade
+    entity_id: sensor.saa_ennuste_21h
+    attribute: sade
+    on_value: [lvgl.label.update: { id: lbl_h7_sade, text: !lambda 'return std::isnan(x) ? std::string("-- mm") : str_sprintf("%.1f mm", x);' }]
+  - platform: homeassistant
+    id: h7_tuntuu
+    entity_id: sensor.saa_ennuste_21h
+    attribute: tuntuu
+    on_value: [lvgl.label.update: { id: lbl_h7_tuntuu, text: !lambda 'return std::isnan(x) ? std::string("") : str_sprintf("tuntuu %.0f°", x);' }]
+  - platform: homeassistant
+    id: h8_temp
+    entity_id: sensor.saa_ennuste_24h
+    on_value: [lvgl.label.update: { id: lbl_h8_temp, text: !lambda 'return std::isnan(x) ? std::string("--°") : str_sprintf("%.0f°", x);' }]
+  - platform: homeassistant
+    id: h8_sade
+    entity_id: sensor.saa_ennuste_24h
+    attribute: sade
+    on_value: [lvgl.label.update: { id: lbl_h8_sade, text: !lambda 'return std::isnan(x) ? std::string("-- mm") : str_sprintf("%.1f mm", x);' }]
+  - platform: homeassistant
+    id: h8_tuntuu
+    entity_id: sensor.saa_ennuste_24h
+    attribute: tuntuu
+    on_value: [lvgl.label.update: { id: lbl_h8_tuntuu, text: !lambda 'return std::isnan(x) ? std::string("") : str_sprintf("tuntuu %.0f°", x);' }]
+
+  - platform: homeassistant
+    id: t_tuntuu
+    entity_id: sensor.ulko_tuntuu_kuin
+    on_value:
+      - lvgl.label.update:
+          id: lbl_tuntuu
+          text: !lambda 'return std::isnan(x) ? std::string("") : str_sprintf("Tuntuu kuin %.0f°", x);'
+
+  # --- Sisäilma (Ruuvi-anturit) ---
+  - platform: homeassistant
+    id: r0_t
+    entity_id: sensor.ruuvi_olohuone_temperature
+    on_value: [lvgl.label.update: { id: lbl_r0_t, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f°", x);' }]
+  - platform: homeassistant
+    id: r0_h
+    entity_id: sensor.ruuvi_olohuone_humidity
+    on_value: [lvgl.label.update: { id: lbl_r0_h, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f %%", x);' }]
+  - platform: homeassistant
+    id: r0_c
+    entity_id: sensor.ruuvi_olohuone_carbon_dioxide
+    on_value:
+      - lvgl.label.update:
+          id: lbl_r0_c
+          text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f ppm", x);'
+          text_color: !lambda 'return x > 1200 ? lv_color_hex(0xFF5252) : x > 900 ? lv_color_hex(0xFF9F43) : lv_color_hex(0x8A96A3);'
+  - platform: homeassistant
+    id: r1_t
+    entity_id: sensor.ruuvi_buduaari_temperature
+    on_value: [lvgl.label.update: { id: lbl_r1_t, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f°", x);' }]
+  - platform: homeassistant
+    id: r1_h
+    entity_id: sensor.ruuvi_buduaari_humidity
+    on_value: [lvgl.label.update: { id: lbl_r1_h, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f %%", x);' }]
+  - platform: homeassistant
+    id: r1_c
+    entity_id: sensor.ruuvi_buduaari_carbon_dioxide
+    on_value:
+      - lvgl.label.update:
+          id: lbl_r1_c
+          text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f ppm", x);'
+          text_color: !lambda 'return x > 1200 ? lv_color_hex(0xFF5252) : x > 900 ? lv_color_hex(0xFF9F43) : lv_color_hex(0x8A96A3);'
+  - platform: homeassistant
+    id: r2_t
+    entity_id: sensor.ruuvi_makuuhuone_temperature
+    on_value: [lvgl.label.update: { id: lbl_r2_t, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f°", x);' }]
+  - platform: homeassistant
+    id: r2_h
+    entity_id: sensor.ruuvi_makuuhuone_humidity
+    on_value: [lvgl.label.update: { id: lbl_r2_h, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f %%", x);' }]
+  - platform: homeassistant
+    id: r3_t
+    entity_id: sensor.ruuvi_tyohuone_temperature
+    on_value: [lvgl.label.update: { id: lbl_r3_t, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f°", x);' }]
+  - platform: homeassistant
+    id: r3_h
+    entity_id: sensor.ruuvi_tyohuone_humidity
+    on_value: [lvgl.label.update: { id: lbl_r3_h, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f %%", x);' }]
+  - platform: homeassistant
+    id: r4_t
+    entity_id: sensor.ruuvi_lastenhuone_1_temperature
+    on_value: [lvgl.label.update: { id: lbl_r4_t, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f°", x);' }]
+  - platform: homeassistant
+    id: r4_h
+    entity_id: sensor.ruuvi_lastenhuone_1_humidity
+    on_value: [lvgl.label.update: { id: lbl_r4_h, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f %%", x);' }]
+  - platform: homeassistant
+    id: r5_t
+    entity_id: sensor.ruuvi_lastenhuone_2_temperature
+    on_value: [lvgl.label.update: { id: lbl_r5_t, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f°", x);' }]
+  - platform: homeassistant
+    id: r5_h
+    entity_id: sensor.ruuvi_lastenhuone_2_humidity
+    on_value: [lvgl.label.update: { id: lbl_r5_h, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f %%", x);' }]
+  - platform: homeassistant
+    id: r6_t
+    entity_id: sensor.ruuvi_kylpyhuone_temperature
+    on_value: [lvgl.label.update: { id: lbl_r6_t, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f°", x);' }]
+  - platform: homeassistant
+    id: r6_h
+    entity_id: sensor.ruuvi_kylpyhuone_humidity
+    on_value: [lvgl.label.update: { id: lbl_r6_h, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f %%", x);' }]
+  - platform: homeassistant
+    id: r7_t
+    entity_id: sensor.ruuvi_wc_temperature
+    on_value: [lvgl.label.update: { id: lbl_r7_t, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f°", x);' }]
+  - platform: homeassistant
+    id: r7_h
+    entity_id: sensor.ruuvi_wc_humidity
+    on_value: [lvgl.label.update: { id: lbl_r7_h, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f %%", x);' }]
+  - platform: homeassistant
+    id: r8_t
+    entity_id: sensor.ruuvi_varasto_temperature
+    on_value: [lvgl.label.update: { id: lbl_r8_t, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f°", x);' }]
+  - platform: homeassistant
+    id: r8_h
+    entity_id: sensor.ruuvi_varasto_humidity
+    on_value: [lvgl.label.update: { id: lbl_r8_h, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f %%", x);' }]
+  - platform: homeassistant
+    id: r9_t
+    entity_id: sensor.ruuvi_alapohja_temperature
+    on_value: [lvgl.label.update: { id: lbl_r9_t, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f°", x);' }]
+  - platform: homeassistant
+    id: r9_h
+    entity_id: sensor.ruuvi_alapohja_humidity
+    on_value: [lvgl.label.update: { id: lbl_r9_h, text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.0f %%", x);' }]
+
+  # --- Sähköautosivu ---
+  - platform: homeassistant
+    id: ev_hinta
+    entity_id: sensor.nordpool_kwh_fi_eur_3_095_0255
+    filters:
+      - multiply: 100
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_hinta
+          text: !lambda 'return std::isnan(x) ? std::string("--") : str_sprintf("%.1f", x);'
+      - script.execute: ev_hintavari
+
+  - platform: homeassistant
+    id: ev_raja
+    entity_id: input_number.ev_hintaraja
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_raja
+          text: !lambda 'return std::isnan(x) ? std::string("-- c") : str_sprintf("%.1f c", x);'
+      - script.execute: ev_hintavari
+
+  - platform: homeassistant
+    id: ev_tarve
+    entity_id: input_number.ev_tavoite_pct
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_tarve
+          text: !lambda 'return str_sprintf("%.0f %%", x);'
+      - lvgl.label.update:
+          id: lbl_ev_raja_tavoite
+          text: !lambda |-
+            if (std::isnan(x)) return std::string("Lataus jatkuu tavoitevaraukseen asti. Tämä on oletustila, johon muut lataustilat palaavat.");
+            return str_sprintf("Lataus jatkuu tavoitevaraukseen %.0f %% asti. Tämä on oletustila, johon muut lataustilat palaavat.", x);
+
+  # Arvioitu toimintamatka (auton integraatio, esim. MySkoda)
+  - platform: homeassistant
+    id: ev_range
+    entity_id: sensor.${auto}_battery_range
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_range
+          text: !lambda 'return std::isnan(x) ? std::string("Toimintamatka -- km") : str_sprintf("Toimintamatka %.0f km", x);'
+
+  # Auton varaus (auton integraatio, esim. MySkoda)
+  - platform: homeassistant
+    id: ev_soc
+    entity_id: sensor.${auto}_battery_state_of_charge
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_varoitus
+          text: !lambda 'return std::isnan(x) ? std::string("Lataa!") : str_sprintf("Akku %.0f %%", x);'
+      - lvgl.label.update:
+          id: lbl_ev_soc
+          text: !lambda 'return std::isnan(x) ? std::string("-- %") : str_sprintf("%.0f %%", x);'
+          text_color: !lambda 'return (!std::isnan(x) && x < 20) ? lv_color_hex(0xFF9F43) : lv_color_hex(0xFFFFFF);'
+
+  - platform: homeassistant
+    id: ev_oletus_arvio
+    entity_id: sensor.ev_latausohjaus
+    attribute: oletus_arvio_pct
+    on_value:
+      - script.execute: ev_raja_arvio
+
+  - platform: homeassistant
+    id: ev_arvio
+    entity_id: sensor.ev_latausohjaus
+    attribute: arvio_eur
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_arvio
+          text: !lambda 'return str_sprintf("Arvioitu hinta %.2f €", x);'
+
+  # Talon kokonaisteho P1-mittarista
+  - platform: homeassistant
+    id: ev_talo
+    entity_id: sensor.p1_meter_power
+    on_value:
+      - lvgl.label.update:
+          id: lbl_ev_talo
+          text: !lambda |-
+            if (std::isnan(id(ev_talo).state)) return std::string("Talon kulutus -- kW");
+            return str_sprintf("Talon kulutus %.1f kW", id(ev_talo).state / 1000.0f);
+# ---------------------------------------------------------------------
+#  Käyttöliittymä
+# ---------------------------------------------------------------------
+lvgl:
+  id: lvgl_comp
+  displays: [lcd]
+  touchscreens: [touch]
+  rotation: 90               # vaaka-asento, USB-C oikealla (ylösalaisin → 270)
+  buffer_size: 25%
+  bg_color: c_bg
+  text_color: 0xFFFFFF
+  text_font: f_s
+  on_idle:
+    timeout: ${idle_timeout}
+    then:
+      - light.turn_off: backlight
+      - lambda: 'id(kamera_tila) = 0;'
+      - lvgl.page.show: sivu_koti
+      - script.execute: { id: korosta_nav, i: 0 }
+      - lvgl.pause:
+
+  style_definitions:
+    - id: kortti
+      bg_color: c_card
+      bg_opa: COVER
+      text_color: 0xFFFFFF
+      radius: 20
+      border_width: 0
+      pad_all: 20
+    - id: sarake
+      bg_color: c_card
+      bg_opa: COVER
+      text_color: 0xFFFFFF
+      radius: 16
+      border_width: 0
+      pad_all: 8
+
+    - id: ev_kortti
+      bg_color: ev_card
+      bg_opa: COVER
+      text_color: 0xFFFFFF
+      radius: 20
+      border_width: 0
+      pad_all: 20
+    - id: ev_tilanappi
+      bg_color: ev_btn
+      bg_opa: COVER
+      text_color: 0xFFFFFF
+      radius: 20
+      border_width: 3
+      border_color: ev_btn
+    - id: ev_pieninappi
+      bg_color: ev_btn
+      bg_opa: COVER
+      text_color: 0xFFFFFF
+      radius: 40
+      border_width: 0
+
+  # Vasen navigointipalkki ja yläpalkki näkyvät kaikilla sivuilla.
+  # Sisältöalue: x 136–1264, y 80–704.
+  top_layer:
+    widgets:
+      - label:
+          id: lbl_kello
+          x: 140
+          y: 14
+          text_font: f_kello
+          text: "--:--"
+      - label:
+          id: lbl_pvm
+          align: TOP_RIGHT
+          x: -18
+          y: 26
+          text_color: c_dim
+          text: ""
+      - obj:
+          id: navipalkki
+          x: 0
+          y: 0
+          width: 120
+          height: 720
+          bg_color: 0x0A0D10
+          bg_opa: COVER
+          radius: 0
+          border_width: 0
+          pad_all: 0
+          scrollable: false
+          widgets:
+            - button:
+                x: 0
+                y: 20
+                width: 120
+                height: 150
+                bg_opa: TRANSP
+                shadow_width: 0
+                on_click:
+                  - lvgl.page.show: sivu_koti
+                  - script.execute: { id: korosta_nav, i: 0 }
+                widgets:
+                  - label: { id: nav_koti, align: TOP_MID, y: 22, text_font: f_ikoni, text_color: c_on, text: "\U000F02DC" }
+                  - label: { align: BOTTOM_MID, y: -18, text_font: f_pieni, text_color: c_dim, text: "Koti" }
+            - button:
+                x: 0
+                y: 190
+                width: 120
+                height: 150
+                bg_opa: TRANSP
+                shadow_width: 0
+                on_click:
+                  - lvgl.page.show: sivu_ilma
+                  - script.execute: { id: korosta_nav, i: 1 }
+                widgets:
+                  - label: { id: nav_ilma, align: TOP_MID, y: 22, text_font: f_ikoni, text_color: c_dim, text: "\U000F050F" }
+                  - label: { align: BOTTOM_MID, y: -18, text_font: f_pieni, text_color: c_dim, text: "Sisäilma" }
+            - button:
+                x: 0
+                y: 360
+                width: 120
+                height: 150
+                bg_opa: TRANSP
+                shadow_width: 0
+                on_click:
+                  - lvgl.page.show: sivu_ev
+                  - script.execute: { id: korosta_nav, i: 2 }
+                widgets:
+                  - label: { id: nav_ev, align: TOP_MID, y: 22, text_font: f_ikoni, text_color: c_dim, text: "\U000F0B6C" }
+                  - label: { align: BOTTOM_MID, y: -18, text_font: f_pieni, text_color: c_dim, text: "Sähköauto" }
+            - button:
+                x: 0
+                y: 530
+                width: 120
+                height: 150
+                bg_opa: TRANSP
+                shadow_width: 0
+                on_click:
+                  - lambda: 'id(kamera_tila) = 1;'
+                  - lvgl.page.show: sivu_kamerat
+                  - script.execute: { id: korosta_nav, i: 3 }
+                widgets:
+                  - label: { id: nav_kamerat, align: TOP_MID, y: 22, text_font: f_ikoni, text_color: c_dim, text: "\U000F07AE" }
+                  - label: { align: BOTTOM_MID, y: -18, text_font: f_pieni, text_color: c_dim, text: "Kamerat" }
+
+  pages:
+    # ================= Koti =================
+    - id: sivu_koti
+      bg_color: c_bg
+      scrollable: false
+      widgets:
+        # --- Sää nyt ---
+        - obj:
+            styles: kortti
+            x: 136
+            y: 80
+            width: 700
+            height: 300
+            scrollable: false
+            pad_all: 24
+            widgets:
+              - label: { id: ico_nyt, x: 0, y: 0, text_font: f_saa_iso, text: "\U000F0F2F" }
+              - label: { id: lbl_ulko, x: 170, y: -6, text_font: f_xl, text: "--°" }
+              - label: { id: lbl_tila_nyt, x: 176, y: 146, text_font: f_m, text_color: c_dim, text: "–" }
+              - label: { id: lbl_tuntuu, x: 176, y: 186, text_color: c_dim, text: "" }
+              # Latausvaroitus: näkyy vain, kun binary_sensor.ev_latausvaroitus on päällä
+              - obj:
+                  id: merkki_ev_varoitus
+                  hidden: true
+                  align: TOP_RIGHT
+                  width: 116
+                  height: 112
+                  bg_color: 0x3A1414
+                  bg_opa: COVER
+                  border_width: 2
+                  border_color: c_alarm
+                  radius: 16
+                  pad_all: 4
+                  scrollable: false
+                  on_click:
+                    - lvgl.page.show: sivu_ev
+                    - script.execute: { id: korosta_nav, i: 2 }
+                  widgets:
+                    - label: { align: TOP_MID, y: 4, text_font: f_ikoni, text_color: c_alarm, text: "\U000F0B6C" }
+                    - label: { id: lbl_ev_varoitus, align: BOTTOM_MID, y: -6, text_font: f_pieni, text_color: c_alarm, text: "Lataa!" }
+              - label:
+                  id: lbl_tanaan
+                  align: BOTTOM_LEFT
+                  width: 652
+                  long_mode: DOT
+                  text_color: c_dim
+                  text: "Ylin --  ·  Alin --"
+
+        # --- Kello ---
+        - obj:
+            styles: kortti
+            x: 852
+            y: 80
+            width: 412
+            height: 300
+            scrollable: false
+            widgets:
+              - label: { id: lbl_iso_kello, align: TOP_MID, y: 10, text_font: f_xl, text: "--:--" }
+              - label: { id: lbl_iso_pvm, align: BOTTOM_MID, y: -16, text_font: f_m, text_color: c_dim, text: "" }
+
+        # --- Ennuste 24 h, 3 h välein ---
+        - obj:
+            styles: sarake
+            x: 136
+            y: 396
+            width: 127
+            height: 308
+            scrollable: false
+            widgets:
+              - label: { id: lbl_h1_klo, align: TOP_MID, y: 10, text_color: c_dim, text: "--:--" }
+              - label: { id: ico_h1, align: TOP_MID, y: 50, text_font: f_saa_pieni, text: "\U000F0F2F" }
+              - label: { id: lbl_h1_temp, align: TOP_MID, y: 140, text_font: f_m, text: "--°" }
+              - label: { id: lbl_h1_tuntuu, align: TOP_MID, y: 190, text_font: f_pieni, text_color: c_dim, text: "" }
+              - label: { id: lbl_h1_sade, align: BOTTOM_MID, y: -12, text_font: f_pieni, text_color: c_dim, text: "-- mm" }
+        - obj:
+            styles: sarake
+            x: 279
+            y: 396
+            width: 127
+            height: 308
+            scrollable: false
+            widgets:
+              - label: { id: lbl_h2_klo, align: TOP_MID, y: 10, text_color: c_dim, text: "--:--" }
+              - label: { id: ico_h2, align: TOP_MID, y: 50, text_font: f_saa_pieni, text: "\U000F0F2F" }
+              - label: { id: lbl_h2_temp, align: TOP_MID, y: 140, text_font: f_m, text: "--°" }
+              - label: { id: lbl_h2_tuntuu, align: TOP_MID, y: 190, text_font: f_pieni, text_color: c_dim, text: "" }
+              - label: { id: lbl_h2_sade, align: BOTTOM_MID, y: -12, text_font: f_pieni, text_color: c_dim, text: "-- mm" }
+        - obj:
+            styles: sarake
+            x: 422
+            y: 396
+            width: 127
+            height: 308
+            scrollable: false
+            widgets:
+              - label: { id: lbl_h3_klo, align: TOP_MID, y: 10, text_color: c_dim, text: "--:--" }
+              - label: { id: ico_h3, align: TOP_MID, y: 50, text_font: f_saa_pieni, text: "\U000F0F2F" }
+              - label: { id: lbl_h3_temp, align: TOP_MID, y: 140, text_font: f_m, text: "--°" }
+              - label: { id: lbl_h3_tuntuu, align: TOP_MID, y: 190, text_font: f_pieni, text_color: c_dim, text: "" }
+              - label: { id: lbl_h3_sade, align: BOTTOM_MID, y: -12, text_font: f_pieni, text_color: c_dim, text: "-- mm" }
+        - obj:
+            styles: sarake
+            x: 565
+            y: 396
+            width: 127
+            height: 308
+            scrollable: false
+            widgets:
+              - label: { id: lbl_h4_klo, align: TOP_MID, y: 10, text_color: c_dim, text: "--:--" }
+              - label: { id: ico_h4, align: TOP_MID, y: 50, text_font: f_saa_pieni, text: "\U000F0F2F" }
+              - label: { id: lbl_h4_temp, align: TOP_MID, y: 140, text_font: f_m, text: "--°" }
+              - label: { id: lbl_h4_tuntuu, align: TOP_MID, y: 190, text_font: f_pieni, text_color: c_dim, text: "" }
+              - label: { id: lbl_h4_sade, align: BOTTOM_MID, y: -12, text_font: f_pieni, text_color: c_dim, text: "-- mm" }
+        - obj:
+            styles: sarake
+            x: 708
+            y: 396
+            width: 127
+            height: 308
+            scrollable: false
+            widgets:
+              - label: { id: lbl_h5_klo, align: TOP_MID, y: 10, text_color: c_dim, text: "--:--" }
+              - label: { id: ico_h5, align: TOP_MID, y: 50, text_font: f_saa_pieni, text: "\U000F0F2F" }
+              - label: { id: lbl_h5_temp, align: TOP_MID, y: 140, text_font: f_m, text: "--°" }
+              - label: { id: lbl_h5_tuntuu, align: TOP_MID, y: 190, text_font: f_pieni, text_color: c_dim, text: "" }
+              - label: { id: lbl_h5_sade, align: BOTTOM_MID, y: -12, text_font: f_pieni, text_color: c_dim, text: "-- mm" }
+        - obj:
+            styles: sarake
+            x: 851
+            y: 396
+            width: 127
+            height: 308
+            scrollable: false
+            widgets:
+              - label: { id: lbl_h6_klo, align: TOP_MID, y: 10, text_color: c_dim, text: "--:--" }
+              - label: { id: ico_h6, align: TOP_MID, y: 50, text_font: f_saa_pieni, text: "\U000F0F2F" }
+              - label: { id: lbl_h6_temp, align: TOP_MID, y: 140, text_font: f_m, text: "--°" }
+              - label: { id: lbl_h6_tuntuu, align: TOP_MID, y: 190, text_font: f_pieni, text_color: c_dim, text: "" }
+              - label: { id: lbl_h6_sade, align: BOTTOM_MID, y: -12, text_font: f_pieni, text_color: c_dim, text: "-- mm" }
+        - obj:
+            styles: sarake
+            x: 994
+            y: 396
+            width: 127
+            height: 308
+            scrollable: false
+            widgets:
+              - label: { id: lbl_h7_klo, align: TOP_MID, y: 10, text_color: c_dim, text: "--:--" }
+              - label: { id: ico_h7, align: TOP_MID, y: 50, text_font: f_saa_pieni, text: "\U000F0F2F" }
+              - label: { id: lbl_h7_temp, align: TOP_MID, y: 140, text_font: f_m, text: "--°" }
+              - label: { id: lbl_h7_tuntuu, align: TOP_MID, y: 190, text_font: f_pieni, text_color: c_dim, text: "" }
+              - label: { id: lbl_h7_sade, align: BOTTOM_MID, y: -12, text_font: f_pieni, text_color: c_dim, text: "-- mm" }
+        - obj:
+            styles: sarake
+            x: 1137
+            y: 396
+            width: 127
+            height: 308
+            scrollable: false
+            widgets:
+              - label: { id: lbl_h8_klo, align: TOP_MID, y: 10, text_color: c_dim, text: "--:--" }
+              - label: { id: ico_h8, align: TOP_MID, y: 50, text_font: f_saa_pieni, text: "\U000F0F2F" }
+              - label: { id: lbl_h8_temp, align: TOP_MID, y: 140, text_font: f_m, text: "--°" }
+              - label: { id: lbl_h8_tuntuu, align: TOP_MID, y: 190, text_font: f_pieni, text_color: c_dim, text: "" }
+              - label: { id: lbl_h8_sade, align: BOTTOM_MID, y: -12, text_font: f_pieni, text_color: c_dim, text: "-- mm" }
+
+    # ================= Sisäilma =================
+    - id: sivu_ilma
+      bg_color: c_bg
+      scrollable: false
+      widgets:
+        - label: { x: 156, y: 86, text_font: f_m, text: "Sisäilma" }
+        - label: { x: 356, y: 92, width: 110, text_align: RIGHT, text_color: c_dim, text: "°C" }
+        - label: { x: 476, y: 92, width: 76, text_align: RIGHT, text_color: c_dim, text: "RH" }
+        - label: { x: 556, y: 92, width: 116, text_align: RIGHT, text_color: c_dim, text: "CO2" }
+        - label: { x: 928, y: 92, width: 110, text_align: RIGHT, text_color: c_dim, text: "°C" }
+        - label: { x: 1048, y: 92, width: 76, text_align: RIGHT, text_color: c_dim, text: "RH" }
+        - label: { x: 1128, y: 92, width: 116, text_align: RIGHT, text_color: c_dim, text: "CO2" }
+        - obj:
+            styles: kortti
+            x: 136
+            y: 130
+            width: 556
+            height: 103
+            pad_top: 0
+            pad_bottom: 0
+            scrollable: false
+            widgets:
+              - label: { align: LEFT_MID, text_font: f_m, text: "Olohuone" }
+              - label: { id: lbl_r0_t, align: LEFT_MID, x: 200, width: 110, text_align: RIGHT, text_font: f_m, text: "--" }
+              - label: { id: lbl_r0_h, align: LEFT_MID, x: 320, width: 76, text_align: RIGHT, text_color: c_dim, text: "--" }
+              - label: { id: lbl_r0_c, align: LEFT_MID, x: 400, width: 116, text_align: RIGHT, text_color: c_dim, text: "--" }
+        - obj:
+            styles: kortti
+            x: 136
+            y: 245
+            width: 556
+            height: 103
+            pad_top: 0
+            pad_bottom: 0
+            scrollable: false
+            widgets:
+              - label: { align: LEFT_MID, text_font: f_m, text: "Buduaari" }
+              - label: { id: lbl_r1_t, align: LEFT_MID, x: 200, width: 110, text_align: RIGHT, text_font: f_m, text: "--" }
+              - label: { id: lbl_r1_h, align: LEFT_MID, x: 320, width: 76, text_align: RIGHT, text_color: c_dim, text: "--" }
+              - label: { id: lbl_r1_c, align: LEFT_MID, x: 400, width: 116, text_align: RIGHT, text_color: c_dim, text: "--" }
+        - obj:
+            styles: kortti
+            x: 136
+            y: 360
+            width: 556
+            height: 103
+            pad_top: 0
+            pad_bottom: 0
+            scrollable: false
+            widgets:
+              - label: { align: LEFT_MID, text_font: f_m, text: "Makuuhuone" }
+              - label: { id: lbl_r2_t, align: LEFT_MID, x: 200, width: 110, text_align: RIGHT, text_font: f_m, text: "--" }
+              - label: { id: lbl_r2_h, align: LEFT_MID, x: 320, width: 76, text_align: RIGHT, text_color: c_dim, text: "--" }
+              - label: { id: lbl_r2_c, align: LEFT_MID, x: 400, width: 116, text_align: RIGHT, text_color: c_dim, text: "" }
+        - obj:
+            styles: kortti
+            x: 136
+            y: 475
+            width: 556
+            height: 103
+            pad_top: 0
+            pad_bottom: 0
+            scrollable: false
+            widgets:
+              - label: { align: LEFT_MID, text_font: f_m, text: "Työhuone" }
+              - label: { id: lbl_r3_t, align: LEFT_MID, x: 200, width: 110, text_align: RIGHT, text_font: f_m, text: "--" }
+              - label: { id: lbl_r3_h, align: LEFT_MID, x: 320, width: 76, text_align: RIGHT, text_color: c_dim, text: "--" }
+              - label: { id: lbl_r3_c, align: LEFT_MID, x: 400, width: 116, text_align: RIGHT, text_color: c_dim, text: "" }
+        - obj:
+            styles: kortti
+            x: 136
+            y: 590
+            width: 556
+            height: 103
+            pad_top: 0
+            pad_bottom: 0
+            scrollable: false
+            widgets:
+              - label: { align: LEFT_MID, text_font: f_m, text: "Lastenhuone 1" }
+              - label: { id: lbl_r4_t, align: LEFT_MID, x: 200, width: 110, text_align: RIGHT, text_font: f_m, text: "--" }
+              - label: { id: lbl_r4_h, align: LEFT_MID, x: 320, width: 76, text_align: RIGHT, text_color: c_dim, text: "--" }
+              - label: { id: lbl_r4_c, align: LEFT_MID, x: 400, width: 116, text_align: RIGHT, text_color: c_dim, text: "" }
+        - obj:
+            styles: kortti
+            x: 708
+            y: 130
+            width: 556
+            height: 103
+            pad_top: 0
+            pad_bottom: 0
+            scrollable: false
+            widgets:
+              - label: { align: LEFT_MID, text_font: f_m, text: "Lastenhuone 2" }
+              - label: { id: lbl_r5_t, align: LEFT_MID, x: 200, width: 110, text_align: RIGHT, text_font: f_m, text: "--" }
+              - label: { id: lbl_r5_h, align: LEFT_MID, x: 320, width: 76, text_align: RIGHT, text_color: c_dim, text: "--" }
+              - label: { id: lbl_r5_c, align: LEFT_MID, x: 400, width: 116, text_align: RIGHT, text_color: c_dim, text: "" }
+        - obj:
+            styles: kortti
+            x: 708
+            y: 245
+            width: 556
+            height: 103
+            pad_top: 0
+            pad_bottom: 0
+            scrollable: false
+            widgets:
+              - label: { align: LEFT_MID, text_font: f_m, text: "Kylpyhuone" }
+              - label: { id: lbl_r6_t, align: LEFT_MID, x: 200, width: 110, text_align: RIGHT, text_font: f_m, text: "--" }
+              - label: { id: lbl_r6_h, align: LEFT_MID, x: 320, width: 76, text_align: RIGHT, text_color: c_dim, text: "--" }
+              - label: { id: lbl_r6_c, align: LEFT_MID, x: 400, width: 116, text_align: RIGHT, text_color: c_dim, text: "" }
+        - obj:
+            styles: kortti
+            x: 708
+            y: 360
+            width: 556
+            height: 103
+            pad_top: 0
+            pad_bottom: 0
+            scrollable: false
+            widgets:
+              - label: { align: LEFT_MID, text_font: f_m, text: "WC" }
+              - label: { id: lbl_r7_t, align: LEFT_MID, x: 200, width: 110, text_align: RIGHT, text_font: f_m, text: "--" }
+              - label: { id: lbl_r7_h, align: LEFT_MID, x: 320, width: 76, text_align: RIGHT, text_color: c_dim, text: "--" }
+              - label: { id: lbl_r7_c, align: LEFT_MID, x: 400, width: 116, text_align: RIGHT, text_color: c_dim, text: "" }
+        - obj:
+            styles: kortti
+            x: 708
+            y: 475
+            width: 556
+            height: 103
+            pad_top: 0
+            pad_bottom: 0
+            scrollable: false
+            widgets:
+              - label: { align: LEFT_MID, text_font: f_m, text: "Varasto" }
+              - label: { id: lbl_r8_t, align: LEFT_MID, x: 200, width: 110, text_align: RIGHT, text_font: f_m, text: "--" }
+              - label: { id: lbl_r8_h, align: LEFT_MID, x: 320, width: 76, text_align: RIGHT, text_color: c_dim, text: "--" }
+              - label: { id: lbl_r8_c, align: LEFT_MID, x: 400, width: 116, text_align: RIGHT, text_color: c_dim, text: "" }
+        - obj:
+            styles: kortti
+            x: 708
+            y: 590
+            width: 556
+            height: 103
+            pad_top: 0
+            pad_bottom: 0
+            scrollable: false
+            widgets:
+              - label: { align: LEFT_MID, text_font: f_m, text: "Alapohja" }
+              - label: { id: lbl_r9_t, align: LEFT_MID, x: 200, width: 110, text_align: RIGHT, text_font: f_m, text: "--" }
+              - label: { id: lbl_r9_h, align: LEFT_MID, x: 320, width: 76, text_align: RIGHT, text_color: c_dim, text: "--" }
+              - label: { id: lbl_r9_c, align: LEFT_MID, x: 400, width: 116, text_align: RIGHT, text_color: c_dim, text: "" }
+
+    # ================= Sähköauto =================
+    - id: sivu_ev
+      bg_color: ev_bg
+      scrollable: false
+      widgets:
+        # ---------- Hinta ja auton varaus (vasen palsta) ----------
+        - obj:
+            styles: ev_kortti
+            x: 136
+            y: 80
+            width: 552
+            height: 236
+            scrollable: false
+            widgets:
+              - label:
+                  text_font: f_ev_m
+                  text: "Pörssisähkö"
+              - label:
+                  id: lbl_ev_auto
+                  align: TOP_RIGHT
+                  text_font: f_ev_s
+                  text_color: ev_dim
+                  text: "–"
+              - label: { id: lbl_ev_hinta, x: 0, y: 36, text_font: f_ev_l, text: "--" }
+              - label: { id: lbl_ev_soc, align: TOP_RIGHT, y: 36, text_font: f_ev_l, text: "-- %" }
+              - label: { x: 0, y: 124, text_font: f_ev_s, text_color: ev_dim, text: "c/kWh nyt" }
+              - label: { align: TOP_RIGHT, y: 124, text_font: f_ev_s, text_color: ev_dim, text: "akun varaus" }
+              - label:
+                  id: lbl_ev_range
+                  align: BOTTOM_RIGHT
+                  text_font: f_ev_m
+                  text: "Toimintamatka -- km"
+
+        # ---------- Tilanapit ----------
+        - button:
+            id: btn_ev_heti
+            styles: ev_tilanappi
+            x: 136
+            y: 332
+            width: 173
+            height: 150
+            checkable: true
+            checked:
+              bg_color: ev_on
+              border_color: ev_on
+            on_click:
+              - script.execute: { id: ev_valitse, tila: "Pakotettu" }
+            widgets:
+              - label: { align: TOP_MID, y: 10, text_font: f_ev_ico, text: "\U000F0241" }
+              - label: { align: BOTTOM_MID, y: -10, text_font: f_ev_s, text: "Lataa heti" }
+        - button:
+            id: btn_ev_aamu
+            styles: ev_tilanappi
+            x: 325
+            y: 332
+            width: 173
+            height: 150
+            checkable: true
+            checked:
+              bg_color: ev_on
+              border_color: ev_on
+            on_click:
+              - script.execute: { id: ev_valitse, tila: "Aamuksi" }
+            widgets:
+              - label: { align: TOP_MID, y: 10, text_font: f_ev_ico, text: "\U000F0594" }
+              - label: { align: BOTTOM_MID, y: -10, text_font: f_ev_s, text: "Aamuksi" }
+        - button:
+            id: btn_ev_raja
+            styles: ev_tilanappi
+            x: 515
+            y: 332
+            width: 173
+            height: 150
+            checkable: true
+            checked:
+              bg_color: ev_on
+              border_color: ev_on
+            on_click:
+              - script.execute: { id: ev_valitse, tila: "Oletus" }
+            widgets:
+              - label: { align: TOP_MID, y: 10, text_font: f_ev_ico, text: "\U000F0114" }
+              - label: { align: BOTTOM_MID, y: -10, text_font: f_ev_s, text: "Hintaraja" }
+
+        # ---------- Tila nyt ----------
+        - obj:
+            styles: ev_kortti
+            x: 136
+            y: 498
+            width: 552
+            height: 96
+            scrollable: false
+            widgets:
+              - label:
+                  id: lbl_ev_selite
+                  align: LEFT_MID
+                  width: 512
+                  long_mode: DOT
+                  text_font: f_ev_s
+                  text: "–"
+
+        # ---------- Talon kulutus (P1) ----------
+        - obj:
+            styles: ev_kortti
+            x: 136
+            y: 610
+            width: 552
+            height: 94
+            scrollable: false
+            widgets:
+              - label:
+                  id: lbl_ev_talo
+                  align: LEFT_MID
+                  width: 512
+                  long_mode: DOT
+                  text_font: f_ev_s
+                  text_color: ev_dim
+                  text: "Talo -- kW"
+
+        # ---------- Asetukset (oikea palsta): Lataa heti ----------
+        - obj:
+            id: kortti_ev_heti
+            styles: ev_kortti
+            hidden: true
+            x: 704
+            y: 80
+            width: 560
+            height: 624
+            scrollable: false
+            widgets:
+              - label: { text_font: f_ev_m, text_color: ev_dim, text: "Lataa heti" }
+              - label:
+                  y: 70
+                  width: 520
+                  long_mode: WRAP
+                  text_font: f_ev_m
+                  text: "Ladataan heti täyteen hinnasta riippumatta."
+              - label:
+                  y: 200
+                  width: 520
+                  long_mode: WRAP
+                  text_font: f_ev_s
+                  text_color: ev_dim
+                  text: "Palaa hintarajatilaan automaattisesti, kun auto irrotetaan. Pääsulakesuoja on silti käytössä."
+
+        # ---------- Asetukset: Aamuksi ----------
+        - obj:
+            id: kortti_ev_aamu
+            styles: ev_kortti
+            hidden: true
+            x: 704
+            y: 80
+            width: 560
+            height: 624
+            scrollable: false
+            widgets:
+              - label: { text_font: f_ev_m, text_color: ev_dim, text: "Lataa aamuksi edullisesti" }
+              - label: { x: 0, y: 102, text_font: f_ev_m, text: "Valmis klo" }
+              - button:
+                  styles: ev_pieninappi
+                  x: 250
+                  y: 80
+                  width: 80
+                  height: 80
+                  on_click:
+                    - script.execute: { id: ev_aika_muuta, minuutit: -30 }
+                  widgets:
+                    - label: { align: CENTER, text_font: f_ev_ico, text: "\U000F0374" }
+              - label:
+                  id: lbl_ev_valmis
+                  x: 334
+                  y: 102
+                  width: 100
+                  text_align: CENTER
+                  text_font: f_ev_m
+                  text: "--:--"
+              - button:
+                  styles: ev_pieninappi
+                  x: 438
+                  y: 80
+                  width: 80
+                  height: 80
+                  on_click:
+                    - script.execute: { id: ev_aika_muuta, minuutit: 30 }
+                  widgets:
+                    - label: { align: CENTER, text_font: f_ev_ico, text: "\U000F0415" }
+              - label: { x: 0, y: 212, text_font: f_ev_m, text: "Tavoite" }
+              - button:
+                  styles: ev_pieninappi
+                  x: 250
+                  y: 190
+                  width: 80
+                  height: 80
+                  on_click:
+                    - script.execute:
+                        id: ev_numero_muuta
+                        entiteetti: "input_number.ev_tavoite_pct"
+                        nykyinen: !lambda return id(ev_tarve).state;
+                        askel: -5
+                        ala: 20
+                        yla: 100
+                  widgets:
+                    - label: { align: CENTER, text_font: f_ev_ico, text: "\U000F0374" }
+              - label:
+                  id: lbl_ev_tarve
+                  x: 334
+                  y: 212
+                  width: 100
+                  text_align: CENTER
+                  text_font: f_ev_m
+                  text: "-- %"
+              - button:
+                  styles: ev_pieninappi
+                  x: 438
+                  y: 190
+                  width: 80
+                  height: 80
+                  on_click:
+                    - script.execute:
+                        id: ev_numero_muuta
+                        entiteetti: "input_number.ev_tavoite_pct"
+                        nykyinen: !lambda return id(ev_tarve).state;
+                        askel: 5
+                        ala: 20
+                        yla: 100
+                  widgets:
+                    - label: { align: CENTER, text_font: f_ev_ico, text: "\U000F0415" }
+              - label:
+                  id: lbl_ev_jaksot
+                  x: 0
+                  y: 330
+                  width: 520
+                  long_mode: WRAP
+                  text_font: f_ev_s
+                  text: "Latausjaksot: –"
+              - label:
+                  id: lbl_ev_arvio
+                  x: 0
+                  y: 430
+                  text_font: f_ev_s
+                  text_color: ev_dim
+                  text: "Arvioitu hinta – €"
+
+        # ---------- Asetukset: Hintaraja ----------
+        - obj:
+            id: kortti_ev_raja
+            styles: ev_kortti
+            hidden: true
+            x: 704
+            y: 80
+            width: 560
+            height: 624
+            scrollable: false
+            widgets:
+              - label: { text_font: f_ev_m, text_color: ev_dim, text: "Hintaraja" }
+              - label: { x: 0, y: 90, text_font: f_ev_m, text: "Lataa kun hinta enintään" }
+              - label:
+                  id: lbl_ev_raja
+                  x: 0
+                  y: 140
+                  text_font: f_ev_l
+                  text: "-- c"
+              - label:
+                  id: lbl_ev_raja_tavoite
+                  x: 0
+                  y: 250
+                  width: 520
+                  long_mode: WRAP
+                  text_font: f_ev_s
+                  text_color: ev_dim
+                  text: "Lataus jatkuu tavoitevaraukseen -- % asti. Tämä on oletustila, johon muut lataustilat palaavat."
+              - label:
+                  id: lbl_ev_raja_jaksot
+                  x: 0
+                  y: 370
+                  width: 520
+                  long_mode: WRAP
+                  text_font: f_ev_s
+                  text: "Latausjaksot: –"
+              - label:
+                  id: lbl_ev_raja_arvio
+                  x: 0
+                  y: 470
+                  width: 520
+                  long_mode: WRAP
+                  text_font: f_ev_s
+                  text: "Arvio akun varauksesta: –"
+
+    # ================= Kamerat: ruudukko =================
+    - id: sivu_kamerat
+      bg_color: c_bg
+      scrollable: false
+      widgets:
+        - obj:
+            styles: sarake
+            x: 136
+            y: 80
+            width: 365
+            height: 304
+            pad_all: 6
+            scrollable: false
+            on_click:
+              - script.execute: { id: avaa_kamera, nimi: "etupiha" }
+            widgets:
+              - image: { id: img_etupiha, align: TOP_MID, src: kuva_etupiha, clickable: false }
+              - label: { align: BOTTOM_LEFT, x: 8, y: -16, text_font: f_m, text: "Etupiha" }
+        - obj:
+            styles: sarake
+            x: 517
+            y: 80
+            width: 365
+            height: 304
+            pad_all: 6
+            scrollable: false
+            on_click:
+              - script.execute: { id: avaa_kamera, nimi: "takapiha" }
+            widgets:
+              - image: { id: img_takapiha, align: TOP_MID, src: kuva_takapiha, clickable: false }
+              - label: { align: BOTTOM_LEFT, x: 8, y: -16, text_font: f_m, text: "Takapiha" }
+        - obj:
+            styles: sarake
+            x: 898
+            y: 80
+            width: 365
+            height: 304
+            pad_all: 6
+            scrollable: false
+            on_click:
+              - script.execute: { id: avaa_kamera, nimi: "autokatos" }
+            widgets:
+              - image: { id: img_autokatos, align: TOP_MID, src: kuva_autokatos, clickable: false }
+              - label: { align: BOTTOM_LEFT, x: 8, y: -16, text_font: f_m, text: "Autokatos" }
+        - obj:
+            styles: sarake
+            x: 136
+            y: 400
+            width: 365
+            height: 304
+            pad_all: 6
+            scrollable: false
+            on_click:
+              - script.execute: { id: avaa_kamera, nimi: "vaja" }
+            widgets:
+              - image: { id: img_vaja, align: TOP_MID, src: kuva_vaja, clickable: false }
+              - label: { align: BOTTOM_LEFT, x: 8, y: -16, text_font: f_m, text: "Vaja" }
+        - obj:
+            styles: sarake
+            x: 517
+            y: 400
+            width: 365
+            height: 304
+            pad_all: 6
+            scrollable: false
+            on_click:
+              - script.execute: { id: avaa_kamera, nimi: "varasto" }
+            widgets:
+              - image: { id: img_varasto, align: TOP_MID, src: kuva_varasto, clickable: false }
+              - label: { align: BOTTOM_LEFT, x: 8, y: -16, text_font: f_m, text: "Varasto" }
+        - obj:
+            styles: sarake
+            x: 898
+            y: 400
+            width: 365
+            height: 304
+            pad_all: 14
+            scrollable: false
+            widgets:
+              - label: { text_color: c_dim, text: "Viimeisimmät tunnistukset" }
+              - label:
+                  id: lbl_tunnistukset
+                  y: 40
+                  width: 337
+                  long_mode: CLIP
+                  text: "Ei tunnistuksia"
+
+    # ================= Kamerat: iso kuva =================
+    - id: sivu_kamera_iso
+      bg_color: c_bg
+      scrollable: false
+      widgets:
+        - obj:
+            x: 136
+            y: 76
+            width: 1128
+            height: 640
+            bg_opa: TRANSP
+            border_width: 0
+            pad_all: 0
+            scrollable: false
+            on_click:
+              - lambda: 'id(kamera_tila) = 1;'
+              - lvgl.page.show: sivu_kamerat
+            widgets:
+              - image: { id: img_iso, align: CENTER, src: kuva_iso, clickable: false }
+              - label:
+                  id: lbl_kamera_iso
+                  x: 24
+                  y: 20
+                  text_font: f_m
+                  text_color: 0xFFFFFF
+                  bg_color: 0x000000
+                  bg_opa: 70%
+                  pad_all: 8
+                  text: ""
+              - label: { align: BOTTOM_RIGHT, x: -24, y: -20, text_color: 0xFFFFFF, bg_color: 0x000000, bg_opa: 70%, pad_all: 6, text: "Napauta palataksesi" }

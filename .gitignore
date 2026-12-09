@@ -1,0 +1,11 @@
+# Salaisuudet
+secrets.yaml
+*.secret
+.env
+
+# ESPHome-käännöstiedostot
+.esphome/
+**/.pioenvs/
+**/.piolibdeps/
+build/
+*.bin
